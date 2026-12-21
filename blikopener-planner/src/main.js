@@ -7,9 +7,14 @@ import { initAuth, getAccount, login, logout, isPersonalAddress, getMailAccount,
 import { ExcelOnlineBackend, LocalBackend } from './backends.js';
 import { SECTIONS, FIELDS, LISTS, STATUSES, FIELD_BY_KEY, FIRST_ROW, LAST_ROW, fmtDate, periodsFor, inPeriod } from './columns.js';
 import { listMails } from './mail.js';
-import { extract } from './ai.js';
+import { extract, improveWithClaude } from './ai.js';
+import { suggestionsFor, IMPROVABLE } from './suggest.js';
+import { smartCheck } from './classify.js';
 import { makeStaff } from './people.js';
 import { pushToCalendar, removeFromCalendar } from './calendar.js';
+import { requireLogin, logout as hubLogout } from './gate.js';
+
+const HUB_URL = import.meta.env.VITE_HUB_URL || '/';
 import { emptyPlan, isEmptyLead } from './backends.js';
 
 /* ------------------------------------------------------------------ state */
@@ -80,6 +85,11 @@ const processedMailIds = () => new Set([...state.leads.map((l) => l.plan.mailId)
 
 /* ------------------------------------------------------------------ boot */
 async function boot() {
+  // same login as the Enterprise HUB (one sign-in for all apps on this site)
+  await requireLogin(app, {
+    hubUrl: HUB_URL, logo: `${import.meta.env.BASE_URL}logo.svg`,
+    title: 'Blikopener planner', subtitle: 'Meld je aan met de login van de Enterprise HUB.',
+  });
   const s = state.settings;
   if (isMicrosoftMode(s)) {
     try { await initAuth(s); } catch (e) { toast('Aanmelden mislukt: ' + e.message, 'err'); }
@@ -137,14 +147,18 @@ function render() {
         .map(([k, l]) => `<a href="#${k}" class="${state.view === k ? 'active' : ''}">${l}</a>`).join('')}
     </nav>
     <div class="who">
+      <a class="hub-link" href="${HUB_URL}" title="Terug naar de Enterprise HUB">▦ HUB</a>
       <span class="badge ${ms ? '' : 'demo'}">${esc(modeLabel)}</span>
-      ${ms ? (acc ? '<button class="ghost" data-act="logout">Afmelden</button>' : '<button data-act="login">Aanmelden met Howest-account</button>') : ''}
+      <button class="ghost small" data-act="hub-logout" title="Afmelden bij de Enterprise HUB">Afmelden</button>
+      ${ms ? (acc ? '<button class="ghost small" data-act="logout">Microsoft afmelden</button>' : '<button data-act="login">Aanmelden met Howest-account</button>') : ''}
     </div>
     <div class="wave" aria-hidden="true"></div>
   </header>
   ${state.busy ? `<div class="busy"><span class="spinner"></span>${esc(state.busy)}</div>` : ''}
   <main>${ms && !acc ? viewLogin() : ms && !s.excelUrl && state.view !== 'instellingen' ? viewNeedExcel() : views[state.view]?.() || ''}</main>
   <dialog id="leadDialog"></dialog>`;
+  document.querySelectorAll('main .assist').forEach(refreshAssist);
+  fitAll(); document.fonts?.ready.then(() => fitAll()); // re-measure once the web font is in
 }
 
 function viewLogin() {
@@ -198,16 +212,25 @@ function viewInbox() {
           </div></div>
         <div class="meta">${esc(m.from)} · ${new Date(m.received).toLocaleString('nl-BE')}</div>
         <pre class="mailbody">${esc(m.body)}</pre>` : `
-        <div class="empty-state"><img src="${import.meta.env.BASE_URL}logo.svg" alt=""><p>Kies een e-mail links, of plak er een.</p></div>`}
+${viewPaste()}`}
     </section>
   </div>`;
+}
+
+/** Paste a mail straight into the detail panel, then analyse it in the same place. */
+function viewPaste() {
+  return `
+    <div class="panel-head"><h2>Plak een e-mail</h2>
+      <div class="row"><button data-act="analyse-paste">Analyseer &amp; vul in</button></div></div>
+    <p class="hint">Kies links een e-mail, of plak hieronder de volledige tekst van een e-mail of doorgestuurde mail (met afzender, datum en handtekening als dat kan). Daarna vul je hier meteen alles in.</p>
+    <textarea id="pasteBody" class="pastebox" placeholder="Van: …&#10;Verzonden: …&#10;Onderwerp: …&#10;&#10;Beste, …">${esc(state.paste || '')}</textarea>`;
 }
 
 const DRAFT_FIELDS = FIELDS.map((f) => f.key); // every Excel column B..AQ
 
 const CLR = '<button type="button" class="clear" data-act="clear-field" title="Leegmaken" aria-label="Leegmaken">✕</button>';
 
-function fieldInput(f, value, name = f.key, extra = '', rows = 3) {
+function fieldInput(f, value, name = f.key, extra = '', rows = 3, grow = false) {
   const v = value ?? '';
   const miss = String(v).trim() ? '' : ' missing';
   const attrs = `${name ? `name="${name}"` : ''} ${extra} aria-label="${esc(f.label)}"`;
@@ -216,19 +239,19 @@ function fieldInput(f, value, name = f.key, extra = '', rows = 3) {
     return `<span class="field sel${miss}"><select ${attrs}><option value=""></option>${opts.map((o) => `<option ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}${v && !opts.includes(v) ? `<option selected>${esc(v)}</option>` : ''}</select>${CLR}</span>`;
   }
   if (f.type === 'date') return `<span class="field${miss}"><input type="date" ${attrs} value="${esc(v)}">${CLR}</span>`;
-  if (f.type === 'long') return `<span class="field${miss}"><textarea ${attrs} rows="${rows}">${esc(v)}</textarea>${CLR}</span>`;
+  if (f.type === 'long' || (grow && f.type === 'text')) return `<span class="field${miss}"><textarea ${attrs} rows="${rows}"${grow ? ' class="grow"' : ''}>${esc(v)}</textarea>${CLR}</span>`;
   return `<span class="field${miss}"><input ${attrs} value="${esc(v)}">${CLR}</span>`;
 }
 
 /** All Excel columns grouped in the coloured rubrics of the original sheet. */
-function rubricsHtml(values, inputFn = (f, v) => fieldInput(f, v)) {
+function rubricsHtml(values, inputFn = (f, v) => fieldInput(f, v), { uitleg = {} } = {}) {
   let band = '';
   return SECTIONS.map((sec) => {
     const miss = sec.fields.filter((f) => !String(values[f.key] ?? '').trim()).length;
     const head = sec.band !== band ? `<h4 class="band">${esc((band = sec.band))}</h4>` : '';
     return `${head}<section class="rubric" style="--sec:${sec.color}">
       <header><span>${esc(sec.title)}</span><span class="cnt ${miss ? 'warn' : 'ok'}">${miss ? `${miss} leeg` : '✓ volledig'}</span></header>
-      <div class="grid">${sec.fields.map((f) => `<label class="${f.type === 'long' ? 'wide' : ''}">${esc(f.label)}${f.req ? ' *' : ''}${inputFn(f, values[f.key])}</label>`).join('')}</div>
+      <div class="grid">${sec.fields.map((f) => `<label class="${f.type === 'long' ? 'wide' : ''}">${esc(f.label)}${f.req ? ' *' : ''}${inputFn(f, values[f.key])}${uitleg[f.key] ? `<span class="why">↳ ${esc(uitleg[f.key])}</span>` : ''}${f.key === 'vraag' ? '<span class="smart"></span>' : ''}<span class="sugg" data-sugg="${f.key}"></span></label>`).join('')}</div>
     </section>`;
   }).join('');
 }
@@ -275,7 +298,7 @@ function viewDraft() {
   const d = state.draft;
   const target = nextEmptyLead();
   return `
-  <form id="draftForm" class="draft">
+  <form id="draftForm" class="draft assist">
     <div class="panel-head"><h2>Controleer &amp; bewaar</h2><span class="pill">gelezen door ${esc(d._engine)}</span></div>
     <div class="plan-box">
       <label>Soort<select name="plan.soort">${['Workshop', 'Samenwerking', 'Advies', 'Rondleiding', 'Event', 'Andere'].map((o) => `<option ${o === d.soort ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
@@ -284,8 +307,8 @@ function viewDraft() {
       <label>Locatie${withClear(`<input name="plan.locatie" value="${esc(d.locatie)}">`)}</label>
       <label>Aantal deelnemers${withClear(`<input name="plan.aantal" value="${esc(d.aantalDeelnemers)}">`)}</label>
     </div>
-    <p class="hint"><span class="swatch"></span> Oranje = geen info gevonden in de mail. Vul aan wat je weet; de rest kan je later aanvullen in de tab <b>Excel</b>.</p>
-    ${rubricsHtml(d)}
+    <p class="hint"><span class="swatch"></span> Oranje = geen info gevonden in de mail. <b>↳</b> = waarom de app dit zo invulde. <b>💡</b> = voorstel voor een betere invulling. De rest kan je later aanvullen in de tab <b>Excel</b>.</p>
+    ${rubricsHtml(d, undefined, { uitleg: d._uitleg || {} })}
     <div class="row end">
       <button type="button" class="ghost" data-act="cancel-draft">Annuleren</button>
       <select name="targetLead">
@@ -452,7 +475,11 @@ function excelLeads() {
     && (!q || `${l.label} ${JSON.stringify(l.fields)}`.toLowerCase().includes(q))
     && (!state.excel.onlyMissing || filledCount(l) < FIELDS.length));
 }
-const cellInput = (l, f, rows = 1) => fieldInput(f, l.fields[f.key], '', `data-cell="${esc(l.label)}" data-key="${f.key}"`, rows);
+const cellInput = (l, f, rows = 1, grow = false) => fieldInput(f, l.fields[f.key], '', `data-cell="${esc(l.label)}" data-key="${f.key}"`, rows, grow);
+
+/** Let a textarea grow downwards until all of its text is visible. */
+function fitHeight(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 2 + 'px'; }
+const fitAll = (root = document) => root.querySelectorAll('textarea.grow').forEach(fitHeight);
 
 function viewExcel() {
   const leads = excelLeads();
@@ -488,7 +515,7 @@ function excelTable(leads) {
     </thead>
     <tbody>${leads.map((l) => `<tr>
       <th class="stick"><button class="linkish" data-act="excel-open" data-label="${esc(l.label)}" title="Open per rubriek">${esc(l.label)}</button><small class="fill">${filledCount(l)}/${FIELDS.length}</small><div class="meta">${esc(l.fields.organisatie || '')}</div></th>
-      ${FIELDS.map((f) => `<td class="t-${f.type}${String(l.fields[f.key] ?? '').trim() ? '' : ' missing'}">${cellInput(l, f)}</td>`).join('')}
+      ${FIELDS.map((f) => `<td class="t-${f.type}${String(l.fields[f.key] ?? '').trim() ? '' : ' missing'}">${cellInput(l, f, 1, true)}</td>`).join('')}
     </tr>`).join('') || `<tr><td colspan="${FIELDS.length + 1}" class="empty">Geen leads voor deze selectie.</td></tr>`}</tbody>
   </table></div>`;
 }
@@ -503,7 +530,7 @@ function excelRubrics(leads) {
         <b>${esc(l.label)}</b> <span>${esc(l.fields.organisatie || '–')}</span>
         <span class="bar"><i style="width:${(n / FIELDS.length) * 100}%"></i></span><small>${FIELDS.length - n ? `${FIELDS.length - n} leeg` : '✓ volledig'}</small></button>`;
     }).join('')}</aside>
-    <div class="rub-main" data-current="${esc(cur.label)}">
+    <div class="rub-main assist" data-current="${esc(cur.label)}">
       <div class="panel-head"><h3>${esc(cur.label)} · ${esc(cur.fields.organisatie || 'zonder organisatie')} <small class="fill">${filledCount(cur)}/${FIELDS.length}</small></h3>
         <div class="row"><button class="ghost" data-lead="${esc(cur.label)}">Planning &amp; agenda</button><button data-act="excel-next">Volgende onvolledige →</button></div></div>
       ${rubricsHtml(cur.fields, (f) => cellInput(cur, f, 3))}
@@ -549,6 +576,73 @@ async function exportPeriod() {
   toast(`${sel.length} lead(s) uit ${p.label} gedownload.`);
 }
 
+/* ---------- Redenering: suggestions while filling in */
+const dismissed = new Set();
+const suggMap = new Map();
+let suggSeq = 0;
+
+function ctxValues(container) {
+  const v = { plan: {} };
+  const cur = container.dataset.current && state.leads.find((l) => l.label === container.dataset.current);
+  if (cur) Object.assign(v, cur.fields, { plan: { ...cur.plan } });
+  for (const el of container.querySelectorAll('input, select, textarea')) {
+    const k = el.dataset.key || el.name;
+    if (!k) continue;
+    if (k.startsWith('plan.')) v.plan[k.slice(5)] = el.value;
+    else if (FIELD_BY_KEY[k]) v[k] = el.value;
+  }
+  return v;
+}
+const inputFor = (container, key) => container.querySelector(`[data-key="${key}"], [name="${key}"]`);
+
+function refreshAssist(container) {
+  if (!container) return;
+  const v = ctxValues(container);
+  const list = suggestionsFor(v).filter((x) => !dismissed.has(`${x.key}|${x.value || x.reason}`));
+  const byKey = {};
+  for (const x of list) (byKey[x.key] ||= []).push(x);
+  const ai = Boolean(state.settings.anthropicKey);
+  for (const box of container.querySelectorAll('.sugg')) {
+    const key = box.dataset.sugg;
+    const items = (byKey[key] || []).map((x) => {
+      const id = String(++suggSeq); suggMap.set(id, x);
+      return x.kind === 'voorstel'
+        ? `<span class="sugg-item"><span class="ico">💡</span><span class="txt"><b>${x.smart ? 'SMART-voorstel' : 'Voorstel'}:</b> ${esc(x.value)}<span class="reason">Waarom: ${esc(x.reason)}</span></span>
+            <span class="acts"><button type="button" data-act="sugg-use" data-id="${id}">Gebruik</button><button type="button" class="ghost" data-act="sugg-skip" data-id="${id}" title="Negeer dit voorstel">✕</button></span></span>`
+        : `<span class="sugg-item warn"><span class="ico">⚠</span><span class="txt">${esc(x.reason)}</span><span class="acts"><button type="button" class="ghost" data-act="sugg-skip" data-id="${id}" title="Verbergen">✕</button></span></span>`;
+    });
+    if (ai && IMPROVABLE.has(key) && (String(v[key] ?? '').trim() || key === 'vraag')) {
+      items.push(`<button type="button" class="ghost mini" data-act="improve" data-key="${key}">✨ Verbeter met Claude</button>`);
+    }
+    box.innerHTML = items.join('');
+  }
+  const sm = container.querySelector('.smart');
+  if (sm) sm.innerHTML = smartCheck(v.vraag).map((c) => `<span class="sm ${c.ok ? 'ok' : ''}" title="${esc(c.name)}: ${esc(c.hint)}${c.ok ? ' ✓' : ' – ontbreekt'}">${c.letter}<i>${esc(c.name)}</i></span>`).join('');
+}
+
+function applyValue(container, key, value) {
+  const el = inputFor(container, key);
+  if (!el) return;
+  if (el.tagName === 'SELECT' && ![...el.options].some((o) => o.value === value)) el.add(new Option(value, value));
+  el.value = value;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+async function improveField(btn) {
+  const container = btn.closest('.assist'); const key = btn.dataset.key;
+  btn.disabled = true; btn.textContent = '✨ Claude denkt na…';
+  try {
+    const r = await improveWithClaude(key, ctxValues(container), state.settings);
+    const id = String(++suggSeq); suggMap.set(id, { key, value: r.voorstel, kind: 'voorstel' });
+    btn.closest('.sugg').insertAdjacentHTML('afterbegin', `<span class="sugg-item ai"><span class="ico">✨</span><span class="txt"><b>Voorstel van Claude:</b> ${esc(r.voorstel)}<span class="reason">Waarom: ${esc(r.redenering)}</span>${r.ontbreekt?.length ? `<span class="reason">Vraag na bij de aanvrager: ${r.ontbreekt.map(esc).join(' · ')}</span>` : ''}</span>
+      <span class="acts"><button type="button" data-act="sugg-use" data-id="${id}">Gebruik</button><button type="button" class="ghost" data-act="sugg-skip" data-id="${id}">✕</button></span></span>`);
+    btn.remove();
+  } catch (err) {
+    toast(err.message || String(err), 'err'); btn.disabled = false; btn.textContent = '✨ Verbeter met Claude';
+  }
+}
+
 const views = { inbox: viewInbox, aanvragen: viewAanvragen, excel: viewExcel, planning: viewPlanning, instellingen: viewInstellingen };
 
 /* ------------------------------------------------------------------ lead dialog */
@@ -558,7 +652,7 @@ function openLead(label) {
   const dlg = $('#leadDialog');
   const p = lead.plan;
   dlg.innerHTML = `
-  <form method="dialog" id="leadForm" data-label="${esc(lead.label)}">
+  <form method="dialog" id="leadForm" class="assist" data-label="${esc(lead.label)}" data-current="${esc(lead.label)}">
     <div class="panel-head"><h2>${esc(lead.label)} <small>rij ${lead.row}</small></h2><button value="cancel" class="ghost" formnovalidate>✕</button></div>
     <div class="plan-box">
       <label>Status<select name="plan.status">${STATUSES.map((s) => `<option ${s === p.status ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
@@ -580,6 +674,7 @@ function openLead(label) {
     </div>
   </form>`;
   dlg.showModal();
+  refreshAssist(dlg.querySelector('.assist'));
 }
 
 function readForm(form, lead) {
@@ -614,22 +709,36 @@ document.addEventListener('click', async (e) => {
   switch (act) {
     case 'login': return login();
     case 'logout': return logout();
+    case 'hub-logout': hubLogout(); location.reload(); return;
     case 'refresh-mails': return loadMails();
     case 'connect-mailbox':
       try { await connectMailbox(state.settings.mailbox); } catch (err) { toast('Verbinden mislukt: ' + err.message, 'err'); return; }
       return loadMails();
     case 'disconnect-mailbox':
       e.preventDefault(); disconnectMailbox(); state.mails = []; render(); return;
-    case 'paste-mail': {
-      const body = prompt('Plak hier de volledige tekst van de e-mail (inclusief afzender en datum als dat kan):');
-      if (!body) return;
-      const m = { id: 'manual-' + Date.now(), subject: body.match(/Onderwerp:\s*(.*)/i)?.[1] || 'Geplakte e-mail', from: '', received: new Date().toISOString(), body };
-      state.mails.unshift(m); state.selectedMail = m; state.draft = null; render();
-      return;
+    case 'paste-mail':
+      state.selectedMail = null; state.draft = null; render(); $('#pasteBody')?.focus(); return;
+    case 'analyse-paste': {
+      const body = ($('#pasteBody')?.value || '').trim();
+      if (!body) { toast('Plak eerst de tekst van een e-mail.', 'err'); $('#pasteBody')?.focus(); return; }
+      const from = body.match(/^(?:Van|From):\s*(.*)$/im)?.[1]?.trim() || '';
+      const m = { id: 'manual-' + Date.now(), subject: body.match(/^(?:Onderwerp|Subject):\s*(.*)$/im)?.[1]?.trim() || 'Geplakte e-mail', from, received: new Date().toISOString(), body };
+      state.mails.unshift(m); state.selectedMail = m; state.paste = '';
+      return busy('E-mail analyseren…', async () => { state.draft = await extract(m, state.settings, staffContext()); });
     }
     case 'analyse':
       return busy('E-mail analyseren…', async () => { state.draft = await extract(state.selectedMail, state.settings, staffContext()); });
     case 'cancel-draft': state.draft = null; render(); return;
+    case 'sugg-use': {
+      const x = suggMap.get(e.target.closest('[data-id]').dataset.id); const c = e.target.closest('.assist');
+      applyValue(c, x.key, x.value); refreshAssist(c); return;
+    }
+    case 'sugg-skip': {
+      const x = suggMap.get(e.target.closest('[data-id]').dataset.id);
+      if (x) dismissed.add(`${x.key}|${x.value || x.reason}`);
+      e.target.closest('.sugg-item').remove(); return;
+    }
+    case 'improve': return improveField(e.target.closest('[data-act]'));
     case 'excel-mode': state.excel.mode = e.target.closest('[data-mode]').dataset.mode; render(); return;
     case 'excel-open': state.excel.lead = e.target.closest('[data-label]').dataset.label; state.excel.mode = 'rubriek'; render(); window.scrollTo(0, 0); return;
     case 'excel-next': {
@@ -796,6 +905,10 @@ document.addEventListener('submit', async (e) => {
 
 document.addEventListener('input', (e) => {
   if (e.target.closest?.('.field')) markField(e.target);
+  if (e.target.classList?.contains('grow')) fitHeight(e.target);
+  if (e.target.id === 'pasteBody') state.paste = e.target.value;
+  const ac = e.target.closest?.('.assist');
+  if (ac) { clearTimeout(ac._t); ac._t = setTimeout(() => refreshAssist(ac), 350); }
   if (e.target.id === 'excelQ') { state.excel.q = e.target.value; const pos = e.target.selectionStart; render(); const q = $('#excelQ'); q.focus(); q.setSelectionRange(pos, pos); }
   if (e.target.classList?.contains('dates-input')) e.target.closest('label').querySelector('.chips').innerHTML = dateChips(e.target.value);
   if (e.target.id === 'q') { state.filter.q = e.target.value; const pos = e.target.selectionStart; render(); const q = $('#q'); q.focus(); q.setSelectionRange(pos, pos); }
@@ -803,6 +916,7 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', async (e) => {
   if (e.target.closest?.('.field')) markField(e.target);
   if (e.target.dataset?.cell) cellChanged(e.target);
+  if (e.target.closest?.('.assist')) refreshAssist(e.target.closest('.assist'));
   if (e.target.id === 'excelPeriod') { state.excel.period = e.target.value; render(); }
   if (e.target.id === 'excelMissing') { state.excel.onlyMissing = e.target.checked; render(); }
   if (e.target.id === 'statusFilter') { state.filter.status = e.target.value; render(); }
