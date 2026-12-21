@@ -13,6 +13,8 @@ export const DEFAULTS = {
   calendarId: env.VITE_CALENDAR_ID || '',     // shared mailbox address or Microsoft 365 group id
   defaultAttendees: '',
   onlineMeeting: false,
+  teamMembers: env.VITE_TEAM_MEMBERS || '',   // colleagues of The Enterprise / Howest: one name or e-mail per line
+  staffDomains: env.VITE_STAFF_DOMAINS || 'howest.be',
   anthropicKey: '',
   model: 'claude-opus-5-5',
 };

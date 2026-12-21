@@ -55,3 +55,14 @@ export async function pushToCalendar(lead, settings, demo) {
   const created = await graph(t.path, { method: 'POST', body: ev, scopes: t.scopes });
   return created.id;
 }
+
+/** Remove the lead's event from the calendar (no error if it was already deleted in Outlook/Teams). */
+export async function removeFromCalendar(lead, settings, demo) {
+  if (!lead.plan.eventId || demo || String(lead.plan.eventId).startsWith('demo-')) return;
+  const t = target(settings);
+  try {
+    await graph(`${t.path}/${lead.plan.eventId}`, { method: 'DELETE', scopes: t.scopes });
+  } catch (e) {
+    if (!/\((404|410)\)/.test(e.message)) throw e;
+  }
+}

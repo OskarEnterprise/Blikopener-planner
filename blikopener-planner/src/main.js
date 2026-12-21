@@ -8,7 +8,9 @@ import { ExcelOnlineBackend, LocalBackend } from './backends.js';
 import { SECTIONS, LISTS, STATUSES, FIELD_BY_KEY, fmtDate } from './columns.js';
 import { listMails } from './mail.js';
 import { extract } from './ai.js';
-import { pushToCalendar } from './calendar.js';
+import { makeStaff } from './people.js';
+import { pushToCalendar, removeFromCalendar } from './calendar.js';
+import { emptyPlan } from './backends.js';
 
 /* ------------------------------------------------------------------ state */
 const state = {
@@ -43,8 +45,37 @@ async function busy(label, fn) {
   finally { state.busy = ''; render(); }
 }
 
+/** Who works at The Enterprise / Howest: settings list, earlier contactpersons, the signed-in user and the team mailbox. */
+function staffContext() {
+  const s = state.settings;
+  const names = []; const emails = [];
+  for (const line of String(s.teamMembers || '').split(/\n|;/)) {
+    const t = line.trim(); if (!t) continue;
+    const em = t.match(/[\w.+'-]+@[\w-]+(?:\.[\w-]+)+/)?.[0];
+    if (em) emails.push(em);
+    const nm = t.replace(/<[^>]*>/, '').replace(/[\w.+'-]+@[\w-]+(?:\.[\w-]+)+/, '').replace(/[,()]/g, ' ').trim();
+    if (nm) names.push(nm);
+  }
+  for (const l of state.leads) {
+    for (const n of String(l.fields?.contactHogeschool || '').split(/,|;|\/|&|\sen\s/)) if (n.trim()) names.push(n.trim());
+  }
+  const acc = getAccount();
+  if (acc?.username) emails.push(acc.username);
+  if (acc?.name) names.push(acc.name);
+  if (s.mailbox) emails.push(s.mailbox);
+  const mailAcc = getMailAccount(); if (mailAcc?.username) emails.push(mailAcc.username);
+  const domains = String(s.staffDomains || 'howest.be').split(/[,;\s]+/).filter(Boolean);
+  return makeStaff({ names, emails, domains });
+}
+
 const activeLeads = () => state.leads.filter((l) => !l.empty);
-const processedMailIds = () => new Set(state.leads.map((l) => l.plan.mailId).filter(Boolean));
+const IGNORED_KEY = 'blikopener.ignoredMails';
+const ignoredMails = () => new Set(JSON.parse(localStorage.getItem(IGNORED_KEY) || '[]'));
+function setIgnored(id, on) {
+  const set = ignoredMails(); on ? set.add(id) : set.delete(id);
+  localStorage.setItem(IGNORED_KEY, JSON.stringify([...set]));
+}
+const processedMailIds = () => new Set([...state.leads.map((l) => l.plan.mailId).filter(Boolean), ...ignoredMails()]);
 
 /* ------------------------------------------------------------------ boot */
 async function boot() {
@@ -108,9 +139,7 @@ function render() {
       <span class="badge ${ms ? '' : 'demo'}">${esc(modeLabel)}</span>
       ${ms ? (acc ? '<button class="ghost" data-act="logout">Afmelden</button>' : '<button data-act="login">Aanmelden met Howest-account</button>') : ''}
     </div>
-    <svg class="wave" viewBox="0 0 1200 40" preserveAspectRatio="none" aria-hidden="true">
-      <path d="M0 26 H1010 q14 0 14 -12 q0 -12 14 -12 q14 0 14 12 v4 q0 8 12 8 q12 0 12 -8 v-4 q0 -12 14 -12 q14 0 14 12 q0 12 14 12 H1200" />
-    </svg>
+    <div class="wave" aria-hidden="true"></div>
   </header>
   ${state.busy ? `<div class="busy"><span class="spinner"></span>${esc(state.busy)}</div>` : ''}
   <main>${ms && !acc ? viewLogin() : ms && !s.excelUrl && state.view !== 'instellingen' ? viewNeedExcel() : views[state.view]?.() || ''}</main>
@@ -153,14 +182,19 @@ function viewInbox() {
           <li class="${m?.id === x.id ? 'sel' : ''} ${done.has(x.id) ? 'done' : ''}" data-mail="${esc(x.id)}">
             <div class="subj">${esc(x.subject || '(geen onderwerp)')}</div>
             <div class="meta">${esc(x.from)} · ${new Date(x.received).toLocaleDateString('nl-BE')}</div>
-            ${done.has(x.id) ? `<span class="pill ok">verwerkt → ${esc(state.leads.find((l) => l.plan.mailId === x.id)?.label)}</span>` : ''}
+            ${ignoredMails().has(x.id) ? '<span class="pill">genegeerd</span>' : done.has(x.id) ? `<span class="pill ok">verwerkt → ${esc(state.leads.find((l) => l.plan.mailId === x.id)?.label)}</span>` : ''}
           </li>`).join('') || '<li class="empty">Geen e-mails gevonden.</li>'}
       </ul>
     </section>
     <section class="panel detail">
       ${state.draft ? viewDraft() : m ? `
         <div class="panel-head"><h2>${esc(m.subject)}</h2>
-          <button data-act="analyse">Analyseer &amp; vul in</button></div>
+          <div class="row">
+            ${ignoredMails().has(m.id)
+              ? '<button class="ghost" data-act="unignore-mail" title="Terug als nieuwe e-mail tonen">Niet meer negeren</button>'
+              : '<button class="ghost" data-act="ignore-mail" title="Geen aanvraag: niet meer meetellen en overslaan bij Alles verwerken">Negeer</button>'}
+            <button data-act="analyse">Analyseer &amp; vul in</button>
+          </div></div>
         <div class="meta">${esc(m.from)} · ${new Date(m.received).toLocaleString('nl-BE')}</div>
         <pre class="mailbody">${esc(m.body)}</pre>` : `
         <div class="empty-state"><img src="${import.meta.env.BASE_URL}logo.svg" alt=""><p>Kies een e-mail links, of plak er een.</p></div>`}
@@ -171,15 +205,29 @@ function viewInbox() {
 const DRAFT_FIELDS = ['organisatie', 'btw', 'straat', 'postcode', 'stad', 'land', 'voornaam', 'achternaam', 'email', 'telefoon',
   'oorsprong', 'datumContact', 'vanWie', 'contactHogeschool', 'vraag', 'doelgroep', 'termijn', 'verwachting', 'thema'];
 
+const CLR = '<button type="button" class="clear" data-act="clear-field" title="Leegmaken" aria-label="Leegmaken">✕</button>';
+
 function fieldInput(f, value, name = f.key) {
   const v = value ?? '';
   if (f.type === 'list') {
     const opts = LISTS[f.list];
-    return `<select name="${name}"><option value=""></option>${opts.map((o) => `<option ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}${v && !opts.includes(v) ? `<option selected>${esc(v)}</option>` : ''}</select>`;
+    return `<span class="field sel"><select name="${name}"><option value=""></option>${opts.map((o) => `<option ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}${v && !opts.includes(v) ? `<option selected>${esc(v)}</option>` : ''}</select>${CLR}</span>`;
   }
-  if (f.type === 'date') return `<input type="date" name="${name}" value="${esc(v)}">`;
-  if (f.type === 'long') return `<textarea name="${name}" rows="3">${esc(v)}</textarea>`;
-  return `<input name="${name}" value="${esc(v)}">`;
+  if (f.type === 'date') return `<span class="field"><input type="date" name="${name}" value="${esc(v)}">${CLR}</span>`;
+  if (f.type === 'long') return `<span class="field"><textarea name="${name}" rows="3">${esc(v)}</textarea>${CLR}</span>`;
+  return `<span class="field"><input name="${name}" value="${esc(v)}">${CLR}</span>`;
+}
+/** Any input wrapped with a clear (✕) button. */
+const withClear = (input) => `<span class="field">${input}${CLR}</span>`;
+
+/** Requested dates: a text field plus one chip per date, each with its own ✕. */
+function datesInput(value) {
+  return `<input name="plan.gevraagdeData" class="dates-input" value="${esc(value)}" placeholder="dd/mm/jjjj uu:mm-uu:mm; …">
+    <span class="chips">${dateChips(value)}</span>`;
+}
+function dateChips(value) {
+  return String(value || '').split(';').map((x) => x.trim()).filter(Boolean)
+    .map((x, i) => `<span class="chip">${esc(x)}<button type="button" data-act="remove-date" data-i="${i}" title="Verwijder deze datum" aria-label="Verwijder ${esc(x)}">✕</button></span>`).join('');
 }
 
 function mailboxHint() {
@@ -203,10 +251,10 @@ function viewDraft() {
     <div class="panel-head"><h2>Controleer &amp; bewaar</h2><span class="pill">gelezen door ${esc(d._engine)}</span></div>
     <div class="plan-box">
       <label>Soort<select name="plan.soort">${['Workshop', 'Samenwerking', 'Advies', 'Rondleiding', 'Event', 'Andere'].map((o) => `<option ${o === d.soort ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
-      <label class="wide">Samenvatting (agenda)<input name="plan.samenvatting" value="${esc(d.samenvatting)}"></label>
-      <label class="wide">Gevraagde data<input name="plan.gevraagdeData" value="${esc(requestedToString(d.gevraagdeData))}" placeholder="dd/mm/jjjj uu:mm-uu:mm; …"></label>
-      <label>Locatie<input name="plan.locatie" value="${esc(d.locatie)}"></label>
-      <label>Aantal deelnemers<input name="plan.aantal" value="${esc(d.aantalDeelnemers)}"></label>
+      <label class="wide">Samenvatting (agenda)${withClear(`<input name="plan.samenvatting" value="${esc(d.samenvatting)}">`)}</label>
+      <label class="wide">Gevraagde data${datesInput(requestedToString(d.gevraagdeData))}</label>
+      <label>Locatie${withClear(`<input name="plan.locatie" value="${esc(d.locatie)}">`)}</label>
+      <label>Aantal deelnemers${withClear(`<input name="plan.aantal" value="${esc(d.aantalDeelnemers)}">`)}</label>
     </div>
     <div class="grid">
       ${DRAFT_FIELDS.map((k) => { const f = FIELD_BY_KEY[k]; return `<label class="${f.type === 'long' ? 'wide' : ''}">${esc(f.label)}${f.req ? ' *' : ''}${fieldInput(f, d[k])}</label>`; }).join('')}
@@ -342,7 +390,13 @@ function viewInstellingen() {
       <label class="check"><input type="checkbox" name="onlineMeeting" ${s.onlineMeeting ? 'checked' : ''}> Maak er een Teams-vergadering van (met link)</label>
     </fieldset>
     <fieldset>
-      <legend>5 · AI (Claude)</legend>
+      <legend>5 · Wie werkt bij The Enterprise / Howest?</legend>
+      <p class="hint">Zo weet de app wie de <b>aanvrager</b> is en wie <b>contactpersoon binnen de hogeschool</b>. Iedereen met een adres op deze domeinen, de aanvragen-mailbox, jijzelf en de namen die al in de kolom “Contactpersoon binnen de hogeschool” staan, worden automatisch als collega herkend. Vul hier aan met collega’s die vaak doorsturen.</p>
+      <label>E-maildomeinen van collega’s<input name="staffDomains" value="${esc(s.staffDomains)}" placeholder="howest.be"></label>
+      <label class="wide">Collega’s (één naam of e-mailadres per regel)<textarea name="teamMembers" rows="5" placeholder="Voornaam Achternaam&#10;voornaam.achternaam@howest.be">${esc(s.teamMembers)}</textarea></label>
+    </fieldset>
+    <fieldset>
+      <legend>6 · AI (Claude)</legend>
       <p class="hint">Met een API-sleutel leest Claude de e-mails en vult de velden in. Zonder sleutel gebruikt de app eenvoudige regels. De sleutel blijft enkel in deze browser.</p>
       <label>Anthropic API-sleutel<input type="password" name="anthropicKey" value="${esc(s.anthropicKey)}" placeholder="sk-ant-…" autocomplete="off"></label>
       <label>Model<input name="model" value="${esc(s.model)}"></label>
@@ -375,20 +429,21 @@ function openLead(label) {
     <div class="plan-box">
       <label>Status<select name="plan.status">${STATUSES.map((s) => `<option ${s === p.status ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
       <label>Soort<select name="plan.soort">${['', 'Workshop', 'Samenwerking', 'Advies', 'Rondleiding', 'Event', 'Andere'].map((o) => `<option ${o === p.soort ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
-      <label class="wide">Gevraagde data<input name="plan.gevraagdeData" value="${esc(p.gevraagdeData)}" placeholder="dd/mm/jjjj uu:mm-uu:mm; …"></label>
-      <label>Afgesproken datum<input type="date" name="plan.datum" value="${esc(p.datum)}"></label>
-      <label>Van<input type="time" name="plan.start" value="${esc(p.start)}"></label>
-      <label>Tot<input type="time" name="plan.eind" value="${esc(p.eind)}"></label>
-      <label>Locatie<input name="plan.locatie" value="${esc(p.locatie)}"></label>
-      <label class="wide">Collega’s uitnodigen<input name="plan.deelnemers" value="${esc(p.deelnemers)}" placeholder="naam@howest.be; …"></label>
-      <label class="wide">Samenvatting<input name="plan.samenvatting" value="${esc(p.samenvatting)}"></label>
+      <label class="wide">Gevraagde data${datesInput(p.gevraagdeData)}</label>
+      <label>Afgesproken datum${withClear(`<input type="date" name="plan.datum" value="${esc(p.datum)}">`)}</label>
+      <label>Van${withClear(`<input type="time" name="plan.start" value="${esc(p.start)}">`)}</label>
+      <label>Tot${withClear(`<input type="time" name="plan.eind" value="${esc(p.eind)}">`)}</label>
+      <label>Locatie${withClear(`<input name="plan.locatie" value="${esc(p.locatie)}">`)}</label>
+      <label class="wide">Collega’s uitnodigen${withClear(`<input name="plan.deelnemers" value="${esc(p.deelnemers)}" placeholder="naam@howest.be; …">`)}</label>
+      <label class="wide">Samenvatting${withClear(`<input name="plan.samenvatting" value="${esc(p.samenvatting)}">`)}</label>
     </div>
     ${SECTIONS.map((sec, i) => `
       <details ${i < 4 ? 'open' : ''}><summary>${esc(sec.title)}</summary>
         <div class="grid">${sec.fields.map((f) => `<label class="${f.type === 'long' ? 'wide' : ''}">${esc(f.label)}${f.req ? ' *' : ''}${fieldInput(f, lead.fields[f.key])}</label>`).join('')}</div>
       </details>`).join('')}
     <div class="row end sticky">
-      ${p.eventId ? '<span class="pill ok">✓ staat in de Teams-agenda</span>' : ''}
+      ${lead.empty ? '' : '<button type="button" class="ghost danger left" data-act="delete-lead">Verwijder aanvraag</button>'}
+      ${p.eventId ? `<span class="pill ok">✓ staat in de Teams-agenda</span><button type="button" class="ghost" data-act="remove-event" title="Afspraak uit de Teams-agenda halen">Uit agenda</button>` : ''}
       <button type="button" class="push" data-act="push-one">${p.eventId ? 'Agenda bijwerken' : 'Zet in Teams-agenda'}</button>
       <button type="submit" value="save">Opslaan</button>
     </div>
@@ -442,8 +497,50 @@ document.addEventListener('click', async (e) => {
       return;
     }
     case 'analyse':
-      return busy('E-mail analyseren…', async () => { state.draft = await extract(state.selectedMail, state.settings); });
+      return busy('E-mail analyseren…', async () => { state.draft = await extract(state.selectedMail, state.settings, staffContext()); });
     case 'cancel-draft': state.draft = null; render(); return;
+    case 'ignore-mail': case 'unignore-mail':
+      setIgnored(state.selectedMail.id, act === 'ignore-mail'); state.draft = null; render(); return;
+    case 'clear-field': {
+      const el = e.target.closest('.field')?.querySelector('input, select, textarea');
+      if (el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); el.focus(); }
+      return;
+    }
+    case 'remove-date': {
+      const label = e.target.closest('label');
+      const input = label.querySelector('.dates-input');
+      const parts = input.value.split(';').map((x) => x.trim()).filter(Boolean);
+      parts.splice(+e.target.closest('[data-i]').dataset.i, 1);
+      input.value = parts.join('; ');
+      label.querySelector('.chips').innerHTML = dateChips(input.value);
+      return;
+    }
+    case 'delete-lead': {
+      const form = $('#leadForm'); const lead = state.leads.find((l) => l.label === form.dataset.label);
+      const who = [lead.fields.organisatie, [lead.fields.voornaam, lead.fields.achternaam].join(' ').trim()].filter(Boolean).join(' – ');
+      if (!confirm(`${lead.label}${who ? ` (${who})` : ''} volledig verwijderen?\n\nAlle gegevens van deze rij in het Excel worden leeggemaakt${lead.plan.eventId ? ' en de afspraak wordt uit de Teams-agenda gehaald' : ''}. Dit kan je niet ongedaan maken.`)) return;
+      $('#leadDialog').close();
+      return busy('Aanvraag verwijderen…', async () => {
+        await removeFromCalendar(lead, state.settings, !isMicrosoftMode(state.settings));
+        for (const k of Object.keys(lead.fields)) lead.fields[k] = '';
+        lead.plan = emptyPlan(lead.label);
+        await state.backend.saveLead(lead, state.leads);
+        lead.empty = true;
+        toast(`${lead.label} is verwijderd.`);
+      });
+    }
+    case 'remove-event': {
+      const form = $('#leadForm'); const lead = state.leads.find((l) => l.label === form.dataset.label);
+      if (!confirm('De afspraak uit de Teams-agenda halen? De aanvraag zelf blijft bewaard.')) return;
+      readForm(form, lead);
+      $('#leadDialog').close();
+      return busy('Uit de agenda halen…', async () => {
+        await removeFromCalendar(lead, state.settings, !isMicrosoftMode(state.settings));
+        lead.plan.eventId = '';
+        await saveLead(lead);
+        toast(`De afspraak van ${lead.label} is uit de agenda gehaald.`);
+      });
+    }
     case 'process-all': {
       const done = processedMailIds();
       const todo = state.mails.filter((m) => !done.has(m.id));
@@ -452,7 +549,7 @@ document.addEventListener('click', async (e) => {
         let n = 0;
         for (const m of todo) {
           state.busy = `E-mail ${++n}/${todo.length} verwerken…`; render();
-          const d = await extract(m, state.settings);
+          const d = await extract(m, state.settings, staffContext());
           const lead = nextEmptyLead();
           if (!lead) throw new Error('Geen lege rij meer in het Excel.');
           applyDraft(lead, d, m);
@@ -558,6 +655,7 @@ document.addEventListener('submit', async (e) => {
 });
 
 document.addEventListener('input', (e) => {
+  if (e.target.classList?.contains('dates-input')) e.target.closest('label').querySelector('.chips').innerHTML = dateChips(e.target.value);
   if (e.target.id === 'q') { state.filter.q = e.target.value; const pos = e.target.selectionStart; render(); const q = $('#q'); q.focus(); q.setSelectionRange(pos, pos); }
 });
 document.addEventListener('change', async (e) => {

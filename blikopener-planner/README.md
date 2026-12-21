@@ -61,7 +61,7 @@ At <https://entra.microsoft.com> go to **App registrations → New registration*
 |---|---|
 | Name | Blikopener planner |
 | Supported account types | **Accounts in any organizational directory and personal Microsoft accounts** (needed to read the Outlook.com mailbox; if you only use Howest mailboxes, "this organizational directory only" is enough) |
-| Redirect URI | Platform **Single-page application (SPA)**: `https://oskarenterprise.github.io/blikopener-planner/redirect.html` (also add `http://localhost:5173/redirect.html` for local testing) |
+| Redirect URI | Platform **Single-page application (SPA)**: `https://oskarenterprise.github.io/Blikopener-planner/redirect.html` (also add `http://localhost:5173/redirect.html` for local testing) |
 
 Then go to **API permissions → Add → Microsoft Graph → Delegated** and add:
 
@@ -95,11 +95,24 @@ Without a key, the app uses simple rules (e-mail, phone, VAT number, address, da
 
 > E-mail content is sent to the Anthropic API to be processed. Check with Howest (GDPR/DPO) that this is allowed for this kind of contact details.
 
-### 6. Put it on GitHub
+### 6. Who works at The Enterprise / Howest?
 
-1. GitHub account **OskarEnterprise**, repository **blikopener-planner**.
+The app needs to tell the **requester** (the external person asking) apart from colleagues who forward or answer the mail. A person counts as a colleague when:
+
+- their address is on one of the domains under *Instellingen → Wie werkt bij The Enterprise / Howest?* (default `howest.be`);
+- they are the request mailbox or the signed-in user;
+- their name already appears in the column *Contactpersoon binnen de hogeschool* of an earlier lead;
+- or they are on the colleague list in that same settings block (one name or e-mail per line).
+
+Names are compared loosely, so "Van de Casteele" and "Vandecasteele" match. A colleague is never filled in as the requester. They go to *Contactpersoon binnen de hogeschool*, and the phone number or address from a colleague's signature is not used for the requester. The app splits forwarded mails and reply chains into separate messages: the external sender of the oldest message is the requester.
+
+The colleague list is stored in the browser. Set `VITE_TEAM_MEMBERS` (one per line) or `VITE_STAFF_DOMAINS` as an Actions variable to give everyone the same list. These end up in the public JavaScript, so add only names you are fine with being public, or leave it to each user's settings.
+
+### 7. Put it on GitHub
+
+1. GitHub account **OskarEnterprise**, repository **Blikopener-planner** (with a capital B; the Pages address follows that spelling).
 2. Push this code to the `main` branch.
-3. In the repository go to **Settings → Pages → Source: GitHub Actions**. Every push now publishes the app to **https://oskarenterprise.github.io/blikopener-planner/**.
+3. In the repository go to **Settings → Pages → Source: GitHub Actions**. Every push now publishes the app to **https://oskarenterprise.github.io/Blikopener-planner/**.
 4. *(Optional)* Under **Settings → Secrets and variables → Actions → Variables**, set default values so colleagues don't have to fill anything in:
    `VITE_MS_CLIENT_ID`, `VITE_MS_TENANT_ID`, `VITE_MAILBOX` (default `blikopener.leads@outlook.com`), `VITE_MAIL_FOLDER` (e.g. `Inbox`), `VITE_EXCEL_URL`, `VITE_CALENDAR_TARGET` (`me` | `shared` | `group`), `VITE_CALENDAR_ID`.
    These values end up in the public JavaScript. None of them are secret: the client ID is public, and the Excel link only works for signed-in Howest accounts. **Never put an API key here.**
@@ -115,6 +128,13 @@ Without a key, the app uses simple rules (e-mail, phone, VAT number, address, da
    **Alles verwerken** handles every new e-mail in one go. You can still correct the results afterwards under *Aanvragen*.
 3. Once a date is agreed: open the lead, enter the date and time, and set the status to *Bevestigd* (confirmed).
 4. **Planning → Alles naar Teams-agenda**. Done.
+
+**Removing things**
+
+- *Verwijder aanvraag* (in a lead): empties the whole row in the Excel and removes its Teams event.
+- *Uit agenda*: removes only the Teams event.
+- **✕** in a field empties that field, and **✕** on a requested date removes only that date. Click *Opslaan* afterwards.
+- *Negeer* (on an e-mail): for mails that are not a request. They no longer count as new and *Alles verwerken* skips them.
 
 Statuses: *Nieuw → In behandeling → Datum voorgesteld → Bevestigd → Afgerond* (or *Geannuleerd*, cancelled).
 
@@ -136,6 +156,7 @@ The logo is in `public/logo.svg`, and all colours are at the top of `src/style.c
 |---|---|
 | `src/columns.js` | how the Excel is laid out (columns B–AQ, dropdown lists) |
 | `src/ai.js` | reads e-mails with Claude, plus the rule-based fallback |
+| `src/people.js` | splits forwards/reply chains and tells requester and colleagues apart |
 | `src/backends.js` | Excel online (Microsoft Graph) or local (import/export) |
 | `src/mail.js`, `src/calendar.js` | Microsoft Graph for e-mail and the calendar |
 | `src/auth.js`, `redirect.html` | sign-in with MSAL (Howest account + optional Outlook.com mailbox) |

@@ -187,37 +187,15 @@ export class LocalBackend {
     return leads;
   }
 
+  // Export = the original workbook with only the values filled in (layout untouched).
+  // Without an imported file, the blank Blikopener template shipped with the app is used.
   async exportXlsx(leads) {
-    const ExcelJS = await loadExcelJS();
-    const wb = new ExcelJS.Workbook();
+    const { patchWorkbook } = await import('./xlsxpatch.js');
     const tpl = localStorage.getItem(TEMPLATE_KEY);
-    let ws;
-    if (tpl) { await wb.xlsx.load(base64ToArrayBuffer(tpl)); ws = wb.getWorksheet(SHEET_LEADS); }
-    if (!ws) {
-      ws = wb.addWorksheet(SHEET_LEADS);
-      FIELDS.forEach((f) => { ws.getCell(`${f.col}9`).value = f.label; });
-    }
-    for (const lead of leads) {
-      const r = ws.getRow(lead.row);
-      if (!r.getCell(1).value) r.getCell(1).value = lead.label;
-      for (const f of FIELDS) {
-        const v = lead.fields[f.key];
-        const cell = r.getCell(colToIndex(f.col) + 1);
-        if (f.type === 'date' && v && /^\d{4}-\d{2}-\d{2}$/.test(v)) { cell.value = new Date(v + 'T00:00:00Z'); cell.numFmt = 'dd/mm/yyyy'; }
-        else if (/^\d+$/.test(v) && f.key === 'postcode') cell.value = Number(v);
-        else cell.value = v || null;
-      }
-    }
-    let pws = wb.getWorksheet(SHEET_PLANNING);
-    if (pws) wb.removeWorksheet(pws.id);
-    pws = wb.addWorksheet(SHEET_PLANNING);
-    pws.addRow(PLAN_COLUMNS.map(([, l]) => l)).font = { bold: true };
-    leads.filter((l) => !l.empty).forEach((l) => {
-      const row = pws.addRow(PLAN_KEYS.map((k) => (k === 'lead' ? l.label : k === 'datum' && l.plan.datum ? new Date(l.plan.datum + 'T00:00:00Z') : l.plan[k] || '')));
-      row.getCell(PLAN_KEYS.indexOf('datum') + 1).numFmt = 'dd/mm/yyyy';
-    });
-    const out = await wb.xlsx.writeBuffer();
-    const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const buf = tpl
+      ? base64ToArrayBuffer(tpl)
+      : await (await fetch(`${import.meta.env.BASE_URL}template.xlsx`)).arrayBuffer();
+    const blob = await patchWorkbook(buf, leads);
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = `BLIKOPENER_export_${new Date().toISOString().slice(0, 10)}.xlsx`;

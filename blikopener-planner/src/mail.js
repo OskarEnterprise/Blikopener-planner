@@ -20,13 +20,15 @@ export async function listMails(settings, demo) {
     folder = res.value[0].id;
   }
   const res = await graph(
-    `${root}/mailFolders/${folder}/messages?$top=50&$orderby=receivedDateTime desc&$select=id,subject,from,receivedDateTime,body`,
+    `${root}/mailFolders/${folder}/messages?$top=50&$orderby=receivedDateTime desc&$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,body`,
     { scopes, account, headers: { Prefer: 'outlook.body-content-type="text"' } },
   );
   return res.value.map((m) => ({
     id: m.id,
     subject: m.subject,
     from: m.from ? `${m.from.emailAddress.name} <${m.from.emailAddress.address}>` : '',
+    to: (m.toRecipients || []).map((r) => `${r.emailAddress.name || ''} <${r.emailAddress.address}>`),
+    cc: (m.ccRecipients || []).map((r) => `${r.emailAddress.name || ''} <${r.emailAddress.address}>`),
     received: m.receivedDateTime,
     body: m.body?.content || '',
   }));

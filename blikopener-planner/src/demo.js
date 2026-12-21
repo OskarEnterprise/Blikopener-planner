@@ -37,7 +37,14 @@ export function demoMails() {
   return [
     {
       id: 'demo-mail-1', subject: 'FW: Vraag workshop Biotopia', from: 'Collega Howest <collega@howest.be>', received: new Date().toISOString(),
-      body: `---------- Doorgestuurd bericht ----------
+      body: `Hoi team, kunnen jullie dit opnemen? Ik ken de school goed.
+
+Met vriendelijke groeten,
+Collega Howest
+Projectcoördinator | The Enterprise – Howest
++32 56 00 00 00
+
+---------- Doorgestuurd bericht ----------
 Van: Dirk Demo <dirk.demo@example.org>
 Datum: ${new Date().toLocaleDateString('nl-BE')}
 Onderwerp: Vraag workshop Biotopia
