@@ -34,9 +34,8 @@ nav a.active { background: var(--black); color: var(--paper); }
 .who { display: flex; align-items: center; gap: .6rem; }
 .badge { background: var(--paper); padding: .3rem .8rem; border-radius: 999px; font-size: .8rem; font-weight: 600; }
 .badge.demo { background: var(--yellow); }
-/* yellow wave: one fixed wave shape repeated across the width, so it never stretches */
-.wave { position: absolute; left: 0; right: 0; bottom: -10px; height: 20px; pointer-events: none;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='20' viewBox='0 0 48 20'%3E%3Cpath d='M-24 10 Q-12 20 0 10 Q12 0 24 10 T48 10 T72 10' fill='none' stroke='%23FFF200' stroke-width='5'/%3E%3C/svg%3E") repeat-x left center / 48px 20px; }
+/* thick straight yellow line under the header */
+.wave { position: absolute; left: 0; right: 0; bottom: 0; height: 12px; background: var(--yellow, #FFF200); pointer-events: none; }
 
 main { padding: 1.8rem 2rem 3rem; max-width: 1500px; margin: 0 auto; }
 
@@ -240,7 +239,7 @@ button.mini { align-self: flex-start; }
 
 /* ---------- Enterprise HUB login (same as the HUB) */
 .hub-gate { min-height: 100vh; display: grid; place-items: center; padding: 2rem 1rem;
-  background: var(--turquoise) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='20' viewBox='0 0 48 20'%3E%3Cpath d='M-24 10 Q-12 20 0 10 Q12 0 24 10 T48 10 T72 10' fill='none' stroke='%23FFF200' stroke-width='5'/%3E%3C/svg%3E") repeat-x left 70% / 48px 20px; }
+  background: var(--turquoise); border-bottom: 12px solid var(--yellow, #FFF200); box-sizing: border-box; }
 .hub-login { width: min(400px, 100%); background: var(--paper, #fff); border: 2px solid var(--black); border-radius: 20px; padding: 2rem; display: flex; flex-direction: column; gap: .9rem; box-shadow: 8px 8px 0 var(--black); }
 .hub-login-logo { width: 84px; height: 84px; }
 .hub-login h1 { margin: 0; font-size: 1.6rem; font-weight: 800; }
