@@ -1,0 +1,577 @@
+import '@fontsource/poppins/400.css';
+import '@fontsource/poppins/600.css';
+import '@fontsource/poppins/800.css';
+import './style.css';
+import { loadSettings, saveSettings, isMicrosoftMode, DEFAULTS } from './settings.js';
+import { initAuth, getAccount, login, logout, isPersonalAddress, getMailAccount, connectMailbox, disconnectMailbox } from './auth.js';
+import { ExcelOnlineBackend, LocalBackend } from './backends.js';
+import { SECTIONS, LISTS, STATUSES, FIELD_BY_KEY, fmtDate } from './columns.js';
+import { listMails } from './mail.js';
+import { extract } from './ai.js';
+import { pushToCalendar } from './calendar.js';
+
+/* ------------------------------------------------------------------ state */
+const state = {
+  settings: loadSettings(),
+  backend: null,
+  demo: false,
+  leads: [],
+  mails: [],
+  selectedMail: null,
+  draft: null,          // AI result being reviewed
+  view: location.hash.slice(1) || 'inbox',
+  month: (() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1); })(),
+  filter: { q: '', status: '' },
+  busy: '',
+};
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const app = $('#app');
+
+function toast(msg, kind = 'ok') {
+  const t = document.createElement('div');
+  t.className = `toast ${kind}`; t.textContent = msg;
+  document.body.append(t);
+  setTimeout(() => t.remove(), kind === 'err' ? 9000 : 4000);
+}
+
+async function busy(label, fn) {
+  state.busy = label; render();
+  try { return await fn(); }
+  catch (e) { console.error(e); toast(e.message || String(e), 'err'); }
+  finally { state.busy = ''; render(); }
+}
+
+const activeLeads = () => state.leads.filter((l) => !l.empty);
+const processedMailIds = () => new Set(state.leads.map((l) => l.plan.mailId).filter(Boolean));
+
+/* ------------------------------------------------------------------ boot */
+async function boot() {
+  const s = state.settings;
+  if (isMicrosoftMode(s)) {
+    try { await initAuth(s); } catch (e) { toast('Aanmelden mislukt: ' + e.message, 'err'); }
+    if (getAccount()) {
+      state.backend = new ExcelOnlineBackend(s);
+      if (s.excelUrl) await busy('Excel laden…', async () => { state.leads = await state.backend.load(); });
+    }
+  } else {
+    state.demo = !localStorage.getItem('blikopener.local.imported');
+    state.backend = new LocalBackend({ demo: state.demo });
+    state.leads = await state.backend.load();
+  }
+  if (state.view === 'inbox') loadMails();
+  render();
+}
+
+async function loadMails() {
+  if (!state.backend || (isMicrosoftMode(state.settings) && !getAccount())) return;
+  await busy('E-mails ophalen…', async () => { state.mails = await listMails(state.settings, !isMicrosoftMode(state.settings)); });
+}
+
+window.addEventListener('hashchange', () => {
+  state.view = location.hash.slice(1) || 'inbox';
+  if (state.view === 'inbox' && !state.mails.length) loadMails();
+  render();
+});
+
+/* ------------------------------------------------------------------ helpers */
+function parseRequested(str) {
+  // "19/02/2027 09:00-12:00; 26/02/2027" -> [{iso, time}]
+  return String(str || '').split(';').map((part) => {
+    const m = part.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})(.*)/);
+    if (!m) return null;
+    return { iso: `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`, rest: m[4].trim() };
+  }).filter(Boolean);
+}
+function requestedToString(list) {
+  return (list || []).filter((d) => d.datum).map((d) => `${fmtDate(d.datum)}${d.start ? ' ' + d.start + (d.eind ? '-' + d.eind : '') : ''}${d.opmerking ? ' (' + d.opmerking + ')' : ''}`).join('; ');
+}
+const statusClass = (s) => 'st-' + String(s || 'Nieuw').toLowerCase().replace(/\s+/g, '-');
+
+function nextEmptyLead() { return state.leads.find((l) => l.empty); }
+
+/* ------------------------------------------------------------------ render */
+function render() {
+  const s = state.settings;
+  const ms = isMicrosoftMode(s);
+  const acc = getAccount();
+  const modeLabel = ms ? (acc ? acc.username : 'Niet aangemeld') : state.demo ? 'Demo-modus' : 'Lokale modus';
+  app.innerHTML = `
+  <header class="top">
+    <a class="brand" href="#inbox"><img src="${import.meta.env.BASE_URL}logo.svg" alt="The Enterprise"><span>Blikopener<br><b>planner</b></span></a>
+    <nav>
+      ${[['inbox', 'Inbox'], ['aanvragen', 'Aanvragen'], ['planning', 'Planning'], ['instellingen', 'Instellingen']]
+        .map(([k, l]) => `<a href="#${k}" class="${state.view === k ? 'active' : ''}">${l}</a>`).join('')}
+    </nav>
+    <div class="who">
+      <span class="badge ${ms ? '' : 'demo'}">${esc(modeLabel)}</span>
+      ${ms ? (acc ? '<button class="ghost" data-act="logout">Afmelden</button>' : '<button data-act="login">Aanmelden met Howest-account</button>') : ''}
+    </div>
+    <svg class="wave" viewBox="0 0 1200 40" preserveAspectRatio="none" aria-hidden="true">
+      <path d="M0 26 H1010 q14 0 14 -12 q0 -12 14 -12 q14 0 14 12 v4 q0 8 12 8 q12 0 12 -8 v-4 q0 -12 14 -12 q14 0 14 12 q0 12 14 12 H1200" />
+    </svg>
+  </header>
+  ${state.busy ? `<div class="busy"><span class="spinner"></span>${esc(state.busy)}</div>` : ''}
+  <main>${ms && !acc ? viewLogin() : ms && !s.excelUrl && state.view !== 'instellingen' ? viewNeedExcel() : views[state.view]?.() || ''}</main>
+  <dialog id="leadDialog"></dialog>`;
+}
+
+function viewLogin() {
+  return `<section class="hero">
+    <h1>Welkom</h1>
+    <p>Meld je aan met je Howest Microsoft-account om e-mails, het Excel-bestand en de Teams-agenda te gebruiken.</p>
+    <button data-act="login">Aanmelden met Howest-account</button>
+  </section>`;
+}
+function viewNeedExcel() {
+  return `<section class="hero">
+    <h1>Nog één stap</h1>
+    <p>Plak in <a href="#instellingen">Instellingen</a> de deellink naar het Blikopener-Excel op OneDrive/SharePoint/Teams.</p>
+  </section>`;
+}
+
+/* ---------- Inbox */
+function viewInbox() {
+  const done = processedMailIds();
+  const m = state.selectedMail;
+  const open = state.mails.filter((x) => !done.has(x.id)).length;
+  return `
+  <div class="cols">
+    <section class="panel list">
+      <div class="panel-head">
+        <h2>Inbox <small>${open} nieuw</small></h2>
+        <div class="row">
+          <button class="ghost" data-act="refresh-mails" title="Vernieuwen">↻</button>
+          <button class="ghost" data-act="paste-mail">Plak e-mail</button>
+          <button data-act="process-all" ${open ? '' : 'disabled'}>Alles verwerken</button>
+        </div>
+      </div>
+      ${mailboxHint()}
+      <ul class="mails">
+        ${state.mails.map((x) => `
+          <li class="${m?.id === x.id ? 'sel' : ''} ${done.has(x.id) ? 'done' : ''}" data-mail="${esc(x.id)}">
+            <div class="subj">${esc(x.subject || '(geen onderwerp)')}</div>
+            <div class="meta">${esc(x.from)} · ${new Date(x.received).toLocaleDateString('nl-BE')}</div>
+            ${done.has(x.id) ? `<span class="pill ok">verwerkt → ${esc(state.leads.find((l) => l.plan.mailId === x.id)?.label)}</span>` : ''}
+          </li>`).join('') || '<li class="empty">Geen e-mails gevonden.</li>'}
+      </ul>
+    </section>
+    <section class="panel detail">
+      ${state.draft ? viewDraft() : m ? `
+        <div class="panel-head"><h2>${esc(m.subject)}</h2>
+          <button data-act="analyse">Analyseer &amp; vul in</button></div>
+        <div class="meta">${esc(m.from)} · ${new Date(m.received).toLocaleString('nl-BE')}</div>
+        <pre class="mailbody">${esc(m.body)}</pre>` : `
+        <div class="empty-state"><img src="${import.meta.env.BASE_URL}logo.svg" alt=""><p>Kies een e-mail links, of plak er een.</p></div>`}
+    </section>
+  </div>`;
+}
+
+const DRAFT_FIELDS = ['organisatie', 'btw', 'straat', 'postcode', 'stad', 'land', 'voornaam', 'achternaam', 'email', 'telefoon',
+  'oorsprong', 'datumContact', 'vanWie', 'contactHogeschool', 'vraag', 'doelgroep', 'termijn', 'verwachting', 'thema'];
+
+function fieldInput(f, value, name = f.key) {
+  const v = value ?? '';
+  if (f.type === 'list') {
+    const opts = LISTS[f.list];
+    return `<select name="${name}"><option value=""></option>${opts.map((o) => `<option ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}${v && !opts.includes(v) ? `<option selected>${esc(v)}</option>` : ''}</select>`;
+  }
+  if (f.type === 'date') return `<input type="date" name="${name}" value="${esc(v)}">`;
+  if (f.type === 'long') return `<textarea name="${name}" rows="3">${esc(v)}</textarea>`;
+  return `<input name="${name}" value="${esc(v)}">`;
+}
+
+function mailboxHint() {
+  const s = state.settings;
+  if (!isMicrosoftMode(s)) return '<p class="hint">Voorbeeldmails (demo). Koppel Microsoft 365 in Instellingen.</p>';
+  if (isPersonalAddress(s.mailbox)) {
+    const acc = getMailAccount();
+    return acc
+      ? `<p class="hint">Map <b>${esc(s.mailFolder)}</b> in <b>${esc(acc.username)}</b> · <a href="#inbox" data-act="disconnect-mailbox">ontkoppel</a></p>`
+      : `<div class="connect"><p>Verbind de aanvragen-mailbox <b>${esc(s.mailbox)}</b> (eenmalig per browser).</p>
+         <button data-act="connect-mailbox">Verbind ${esc(s.mailbox)}</button></div>`;
+  }
+  return `<p class="hint">Map <b>${esc(s.mailFolder)}</b> in ${esc(s.mailbox || 'je eigen mailbox')}</p>`;
+}
+
+function viewDraft() {
+  const d = state.draft;
+  const target = nextEmptyLead();
+  return `
+  <form id="draftForm" class="draft">
+    <div class="panel-head"><h2>Controleer &amp; bewaar</h2><span class="pill">gelezen door ${esc(d._engine)}</span></div>
+    <div class="plan-box">
+      <label>Soort<select name="plan.soort">${['Workshop', 'Samenwerking', 'Advies', 'Rondleiding', 'Event', 'Andere'].map((o) => `<option ${o === d.soort ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
+      <label class="wide">Samenvatting (agenda)<input name="plan.samenvatting" value="${esc(d.samenvatting)}"></label>
+      <label class="wide">Gevraagde data<input name="plan.gevraagdeData" value="${esc(requestedToString(d.gevraagdeData))}" placeholder="dd/mm/jjjj uu:mm-uu:mm; …"></label>
+      <label>Locatie<input name="plan.locatie" value="${esc(d.locatie)}"></label>
+      <label>Aantal deelnemers<input name="plan.aantal" value="${esc(d.aantalDeelnemers)}"></label>
+    </div>
+    <div class="grid">
+      ${DRAFT_FIELDS.map((k) => { const f = FIELD_BY_KEY[k]; return `<label class="${f.type === 'long' ? 'wide' : ''}">${esc(f.label)}${f.req ? ' *' : ''}${fieldInput(f, d[k])}</label>`; }).join('')}
+    </div>
+    <div class="row end">
+      <button type="button" class="ghost" data-act="cancel-draft">Annuleren</button>
+      <select name="targetLead">
+        <option value="">Nieuwe lead${target ? ` (${esc(target.label)}, rij ${target.row})` : ''}</option>
+        ${activeLeads().map((l) => `<option value="${esc(l.label)}">Aanvullen: ${esc(l.label)} – ${esc(l.fields.organisatie)}</option>`).join('')}
+      </select>
+      <button type="submit">Opslaan in Excel</button>
+    </div>
+  </form>`;
+}
+
+/* ---------- Aanvragen (table) */
+function viewAanvragen() {
+  const q = state.filter.q.toLowerCase();
+  const rows = activeLeads().filter((l) => (!state.filter.status || l.plan.status === state.filter.status)
+    && (!q || JSON.stringify(l.fields).toLowerCase().includes(q)));
+  return `
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Aanvragen <small>${rows.length}</small></h2>
+      <div class="row">
+        <input type="search" id="q" placeholder="Zoeken…" value="${esc(state.filter.q)}">
+        <select id="statusFilter"><option value="">Alle statussen</option>${STATUSES.map((s) => `<option ${s === state.filter.status ? 'selected' : ''}>${s}</option>`).join('')}</select>
+        <button data-act="new-lead">+ Nieuwe lead</button>
+      </div>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Lead</th><th>Organisatie</th><th>Vraag</th><th>Contact</th><th>Status</th><th>Gevraagd</th><th>Afgesproken</th><th>Agenda</th></tr></thead>
+      <tbody>${rows.map((l) => `
+        <tr data-lead="${esc(l.label)}">
+          <td>${esc(l.label)}</td>
+          <td><b>${esc(l.fields.organisatie)}</b><div class="meta">${esc(l.fields.stad)}</div></td>
+          <td class="clip">${esc(l.fields.vraag)}</td>
+          <td>${esc([l.fields.voornaam, l.fields.achternaam].join(' '))}<div class="meta">${esc(l.fields.contactHogeschool)}</div></td>
+          <td><span class="status ${statusClass(l.plan.status)}">${esc(l.plan.status || 'Nieuw')}</span></td>
+          <td class="meta">${esc(l.plan.gevraagdeData)}</td>
+          <td>${fmtDate(l.plan.datum)} ${esc(l.plan.start)}</td>
+          <td>${l.plan.eventId ? '<span class="pill ok">✓ in agenda</span>' : ''}</td>
+        </tr>`).join('') || '<tr><td colspan="8" class="empty">Nog geen aanvragen.</td></tr>'}
+      </tbody>
+    </table></div>
+  </section>`;
+}
+
+/* ---------- Planning (calendar) */
+function viewPlanning() {
+  const first = state.month;
+  const startOffset = (first.getDay() + 6) % 7; // Monday first
+  const gridStart = new Date(first); gridStart.setDate(1 - startOffset);
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const events = {};
+  const add = (iso, item) => { (events[iso] ||= []).push(item); };
+  for (const l of activeLeads()) {
+    if (l.plan.datum) add(l.plan.datum, { l, kind: 'agreed' });
+    else for (const r of parseRequested(l.plan.gevraagdeData)) add(r.iso, { l, kind: 'requested', rest: r.rest });
+  }
+  const days = Array.from({ length: 42 }, (_, i) => { const d = new Date(gridStart); d.setDate(gridStart.getDate() + i); return d; });
+  const isoOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const toPush = activeLeads().filter((l) => l.plan.status === 'Bevestigd' && l.plan.datum && !l.plan.eventId);
+  const upcoming = activeLeads().filter((l) => l.plan.datum && l.plan.datum >= todayIso && l.plan.status !== 'Geannuleerd')
+    .sort((a, b) => (a.plan.datum + a.plan.start).localeCompare(b.plan.datum + b.plan.start));
+  const open = activeLeads().filter((l) => !l.plan.datum && !['Afgerond', 'Geannuleerd'].includes(l.plan.status));
+
+  return `
+  <div class="cols planning">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>${first.toLocaleDateString('nl-BE', { month: 'long', year: 'numeric' })}</h2>
+        <div class="row">
+          <button class="ghost" data-act="month" data-d="-1">‹</button>
+          <button class="ghost" data-act="month" data-d="0">Vandaag</button>
+          <button class="ghost" data-act="month" data-d="1">›</button>
+          <button class="push" data-act="push-all" ${toPush.length ? '' : 'disabled'}>Alles naar Teams-agenda (${toPush.length})</button>
+        </div>
+      </div>
+      <div class="legend"><span class="ev agreed">Afgesproken</span><span class="ev requested">Gevraagd (nog niet bevestigd)</span><span class="ev pushed">In Teams-agenda</span></div>
+      <div class="cal">
+        ${['ma', 'di', 'wo', 'do', 'vr', 'za', 'zo'].map((d) => `<div class="dow">${d}</div>`).join('')}
+        ${days.map((d) => { const iso = isoOf(d); return `
+          <div class="day ${d.getMonth() !== first.getMonth() ? 'out' : ''} ${iso === todayIso ? 'today' : ''}">
+            <div class="num">${d.getDate()}</div>
+            ${(events[iso] || []).map((e) => `<button class="ev ${e.kind} ${e.l.plan.eventId ? 'pushed' : ''} ${statusClass(e.l.plan.status)}" data-lead="${esc(e.l.label)}" title="${esc(e.l.fields.vraag)}">
+              ${e.kind === 'agreed' && e.l.plan.start ? `<b>${esc(e.l.plan.start)}</b> ` : ''}${esc(e.l.fields.organisatie || e.l.label)}</button>`).join('')}
+          </div>`; }).join('')}
+      </div>
+    </section>
+    <aside class="panel side">
+      <h3>Komende afspraken</h3>
+      <ul class="agenda">${upcoming.map((l) => `<li data-lead="${esc(l.label)}"><span class="date">${fmtDate(l.plan.datum)}<br><small>${esc(l.plan.start)}${l.plan.eind ? '–' + esc(l.plan.eind) : ''}</small></span>
+        <span><b>${esc(l.fields.organisatie)}</b><br><small>${esc(l.plan.soort)} · <span class="status ${statusClass(l.plan.status)}">${esc(l.plan.status)}</span> ${l.plan.eventId ? '✓' : ''}</small></span></li>`).join('') || '<li class="empty">Niets gepland.</li>'}</ul>
+      <h3>Nog geen datum</h3>
+      <ul class="agenda">${open.map((l) => `<li data-lead="${esc(l.label)}"><span class="date">–</span><span><b>${esc(l.fields.organisatie || l.label)}</b><br><small>${esc(l.plan.gevraagdeData || 'geen data gevraagd')}</small></span></li>`).join('') || '<li class="empty">Alles is ingepland.</li>'}</ul>
+    </aside>
+  </div>`;
+}
+
+/* ---------- Instellingen */
+function viewInstellingen() {
+  const s = state.settings;
+  const ms = isMicrosoftMode(s);
+  return `
+  <form id="settingsForm" class="panel settings">
+    <h2>Instellingen</h2>
+    <fieldset>
+      <legend>1 · Microsoft 365 (Howest-account)</legend>
+      <p class="hint">Laat leeg voor demo/lokale modus. Hoe je deze waarden krijgt staat in de README (app-registratie in Microsoft Entra).</p>
+      <label>Application (client) ID<input name="clientId" value="${esc(s.clientId)}" placeholder="00000000-0000-0000-0000-000000000000"></label>
+      <label>Directory (tenant) ID<input name="tenantId" value="${esc(s.tenantId)}" placeholder="organizations"></label>
+    </fieldset>
+    <fieldset>
+      <legend>2 · E-mail</legend>
+      <label>Aanvragen-mailbox<input name="mailbox" value="${esc(s.mailbox)}" placeholder="blikopener.leads@outlook.com, een Howest gedeelde mailbox, of leeg = je eigen mailbox"></label>
+      <label>Map<input name="mailFolder" value="${esc(s.mailFolder)}" placeholder="Inbox of bv. Blikopener"></label>
+    </fieldset>
+    <fieldset>
+      <legend>3 · Excel</legend>
+      <label class="wide">Deellink naar het Excel-bestand (OneDrive / SharePoint / Teams-bestanden)<input name="excelUrl" value="${esc(s.excelUrl)}" placeholder="https://howest-my.sharepoint.com/:x:/…"></label>
+      <p class="hint">De app schrijft in tabblad “Leads registreren” en maakt een extra tabblad “Planning (app)” voor status, data en agenda-koppeling.</p>
+    </fieldset>
+    <fieldset>
+      <legend>4 · Teams-agenda</legend>
+      <label>Agenda<select name="calendarTarget">
+        <option value="me" ${s.calendarTarget === 'me' ? 'selected' : ''}>Mijn agenda (+ collega’s uitnodigen)</option>
+        <option value="shared" ${s.calendarTarget === 'shared' ? 'selected' : ''}>Agenda van gedeelde mailbox</option>
+        <option value="group" ${s.calendarTarget === 'group' ? 'selected' : ''}>Agenda van Teams-team (Microsoft 365-groep)</option>
+      </select></label>
+      <label>Adres gedeelde mailbox of groeps-ID<input name="calendarId" value="${esc(s.calendarId)}"></label>
+      <label class="wide">Collega’s altijd uitnodigen (e-mails, ; gescheiden)<input name="defaultAttendees" value="${esc(s.defaultAttendees)}"></label>
+      <label class="check"><input type="checkbox" name="onlineMeeting" ${s.onlineMeeting ? 'checked' : ''}> Maak er een Teams-vergadering van (met link)</label>
+    </fieldset>
+    <fieldset>
+      <legend>5 · AI (Claude)</legend>
+      <p class="hint">Met een API-sleutel leest Claude de e-mails en vult de velden in. Zonder sleutel gebruikt de app eenvoudige regels. De sleutel blijft enkel in deze browser.</p>
+      <label>Anthropic API-sleutel<input type="password" name="anthropicKey" value="${esc(s.anthropicKey)}" placeholder="sk-ant-…" autocomplete="off"></label>
+      <label>Model<input name="model" value="${esc(s.model)}"></label>
+    </fieldset>
+    <div class="row end"><button type="submit">Bewaren</button></div>
+  </form>
+  ${ms ? '' : `
+  <section class="panel settings">
+    <h2>Zonder Microsoft-koppeling</h2>
+    <p class="hint">${state.demo ? 'Je ziet nu fictieve voorbeelddata.' : 'Je werkt op een geïmporteerd Excel-bestand in deze browser.'} Importeer het echte Excel, verwerk mails en exporteer het weer.</p>
+    <div class="row">
+      <label class="file">Importeer Excel<input type="file" id="importFile" accept=".xlsx"></label>
+      <button class="ghost" data-act="export">Exporteer naar Excel</button>
+      <button class="ghost danger" data-act="reset-local">Wis lokale data</button>
+    </div>
+  </section>`}`;
+}
+
+const views = { inbox: viewInbox, aanvragen: viewAanvragen, planning: viewPlanning, instellingen: viewInstellingen };
+
+/* ------------------------------------------------------------------ lead dialog */
+function openLead(label) {
+  const lead = label ? state.leads.find((l) => l.label === label) : nextEmptyLead();
+  if (!lead) { toast('Geen lege rij meer in het Excel (max. rij 102).', 'err'); return; }
+  const dlg = $('#leadDialog');
+  const p = lead.plan;
+  dlg.innerHTML = `
+  <form method="dialog" id="leadForm" data-label="${esc(lead.label)}">
+    <div class="panel-head"><h2>${esc(lead.label)} <small>rij ${lead.row}</small></h2><button value="cancel" class="ghost" formnovalidate>✕</button></div>
+    <div class="plan-box">
+      <label>Status<select name="plan.status">${STATUSES.map((s) => `<option ${s === p.status ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+      <label>Soort<select name="plan.soort">${['', 'Workshop', 'Samenwerking', 'Advies', 'Rondleiding', 'Event', 'Andere'].map((o) => `<option ${o === p.soort ? 'selected' : ''}>${o}</option>`).join('')}</select></label>
+      <label class="wide">Gevraagde data<input name="plan.gevraagdeData" value="${esc(p.gevraagdeData)}" placeholder="dd/mm/jjjj uu:mm-uu:mm; …"></label>
+      <label>Afgesproken datum<input type="date" name="plan.datum" value="${esc(p.datum)}"></label>
+      <label>Van<input type="time" name="plan.start" value="${esc(p.start)}"></label>
+      <label>Tot<input type="time" name="plan.eind" value="${esc(p.eind)}"></label>
+      <label>Locatie<input name="plan.locatie" value="${esc(p.locatie)}"></label>
+      <label class="wide">Collega’s uitnodigen<input name="plan.deelnemers" value="${esc(p.deelnemers)}" placeholder="naam@howest.be; …"></label>
+      <label class="wide">Samenvatting<input name="plan.samenvatting" value="${esc(p.samenvatting)}"></label>
+    </div>
+    ${SECTIONS.map((sec, i) => `
+      <details ${i < 4 ? 'open' : ''}><summary>${esc(sec.title)}</summary>
+        <div class="grid">${sec.fields.map((f) => `<label class="${f.type === 'long' ? 'wide' : ''}">${esc(f.label)}${f.req ? ' *' : ''}${fieldInput(f, lead.fields[f.key])}</label>`).join('')}</div>
+      </details>`).join('')}
+    <div class="row end sticky">
+      ${p.eventId ? '<span class="pill ok">✓ staat in de Teams-agenda</span>' : ''}
+      <button type="button" class="push" data-act="push-one">${p.eventId ? 'Agenda bijwerken' : 'Zet in Teams-agenda'}</button>
+      <button type="submit" value="save">Opslaan</button>
+    </div>
+  </form>`;
+  dlg.showModal();
+}
+
+function readForm(form, lead) {
+  const fd = new FormData(form);
+  for (const [k, v] of fd.entries()) {
+    if (k.startsWith('plan.')) lead.plan[k.slice(5)] = String(v).trim();
+    else if (k in FIELD_BY_KEY) lead.fields[k] = String(v).trim();
+  }
+  if (!lead.plan.status) lead.plan.status = 'Nieuw';
+}
+
+async function saveLead(lead) {
+  await state.backend.saveLead(lead, state.leads);
+  lead.empty = false;
+}
+
+async function pushLead(lead) {
+  const id = await pushToCalendar(lead, state.settings, !isMicrosoftMode(state.settings));
+  lead.plan.eventId = id;
+  await state.backend.savePlan(lead, state.leads);
+}
+
+/* ------------------------------------------------------------------ events */
+document.addEventListener('click', async (e) => {
+  const act = e.target.closest('[data-act]')?.dataset.act;
+  const mailEl = e.target.closest('[data-mail]');
+  const leadEl = e.target.closest('[data-lead]');
+
+  if (mailEl) { state.selectedMail = state.mails.find((m) => m.id === mailEl.dataset.mail); state.draft = null; render(); return; }
+  if (leadEl && !act) { openLead(leadEl.dataset.lead); return; }
+
+  switch (act) {
+    case 'login': return login();
+    case 'logout': return logout();
+    case 'refresh-mails': return loadMails();
+    case 'connect-mailbox':
+      try { await connectMailbox(state.settings.mailbox); } catch (err) { toast('Verbinden mislukt: ' + err.message, 'err'); return; }
+      return loadMails();
+    case 'disconnect-mailbox':
+      e.preventDefault(); disconnectMailbox(); state.mails = []; render(); return;
+    case 'paste-mail': {
+      const body = prompt('Plak hier de volledige tekst van de e-mail (inclusief afzender en datum als dat kan):');
+      if (!body) return;
+      const m = { id: 'manual-' + Date.now(), subject: body.match(/Onderwerp:\s*(.*)/i)?.[1] || 'Geplakte e-mail', from: '', received: new Date().toISOString(), body };
+      state.mails.unshift(m); state.selectedMail = m; state.draft = null; render();
+      return;
+    }
+    case 'analyse':
+      return busy('E-mail analyseren…', async () => { state.draft = await extract(state.selectedMail, state.settings); });
+    case 'cancel-draft': state.draft = null; render(); return;
+    case 'process-all': {
+      const done = processedMailIds();
+      const todo = state.mails.filter((m) => !done.has(m.id));
+      if (!confirm(`${todo.length} nieuwe e-mail(s) automatisch verwerken en als nieuwe leads in het Excel zetten? Je kan ze nadien nog aanpassen bij Aanvragen.`)) return;
+      return busy('Alle e-mails verwerken…', async () => {
+        let n = 0;
+        for (const m of todo) {
+          state.busy = `E-mail ${++n}/${todo.length} verwerken…`; render();
+          const d = await extract(m, state.settings);
+          const lead = nextEmptyLead();
+          if (!lead) throw new Error('Geen lege rij meer in het Excel.');
+          applyDraft(lead, d, m);
+          await saveLead(lead);
+        }
+        toast(`${todo.length} e-mail(s) verwerkt.`);
+      });
+    }
+    case 'new-lead': return openLead(null);
+    case 'month': {
+      const d = +e.target.dataset.d;
+      state.month = d === 0 ? new Date(new Date().getFullYear(), new Date().getMonth(), 1) : new Date(state.month.getFullYear(), state.month.getMonth() + d, 1);
+      render(); return;
+    }
+    case 'push-all': {
+      const list = activeLeads().filter((l) => l.plan.status === 'Bevestigd' && l.plan.datum && !l.plan.eventId);
+      return busy('Naar Teams-agenda sturen…', async () => {
+        let ok = 0;
+        for (const l of list) { try { await pushLead(l); ok++; } catch (err) { toast(`${l.label}: ${err.message}`, 'err'); } }
+        toast(`${ok} afspraak/afspraken in de Teams-agenda gezet.`);
+      });
+    }
+    case 'push-one': {
+      const form = $('#leadForm'); const lead = state.leads.find((l) => l.label === form.dataset.label);
+      readForm(form, lead);
+      if (!lead.plan.datum) { toast('Vul eerst een afgesproken datum in.', 'err'); return; }
+      $('#leadDialog').close();
+      return busy('Naar Teams-agenda sturen…', async () => {
+        if (lead.plan.status === 'Nieuw' || lead.plan.status === 'Datum voorgesteld') lead.plan.status = 'Bevestigd';
+        await saveLead(lead); await pushLead(lead);
+        toast(`${lead.label} staat in de Teams-agenda.`);
+      });
+    }
+    case 'export': return busy('Excel maken…', () => state.backend.exportXlsx(state.leads));
+    case 'reset-local':
+      if (!confirm('Alle lokale data in deze browser wissen?')) return;
+      state.backend.reset(); localStorage.removeItem('blikopener.local.imported'); location.reload(); return;
+    default:
+  }
+});
+
+function applyDraft(lead, d, mail) {
+  for (const k of DRAFT_FIELDS) if (d[k] !== undefined && d[k] !== '') lead.fields[k] = d[k];
+  if (!lead.fields.blikopenerLead) lead.fields.blikopenerLead = 'ja';
+  lead.plan = {
+    ...lead.plan,
+    status: lead.plan.status && lead.plan.status !== 'Nieuw' ? lead.plan.status : (d.gevraagdeData?.length ? 'Datum voorgesteld' : 'Nieuw'),
+    soort: d.soort || lead.plan.soort,
+    samenvatting: d.samenvatting || lead.plan.samenvatting,
+    gevraagdeData: requestedToString(d.gevraagdeData) || lead.plan.gevraagdeData,
+    locatie: d.locatie || lead.plan.locatie,
+    mailId: mail?.id || lead.plan.mailId,
+  };
+}
+
+document.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  if (form.id === 'settingsForm') {
+    const fd = new FormData(form);
+    const s = { ...DEFAULTS, ...state.settings };
+    for (const k of Object.keys(DEFAULTS)) if (fd.has(k)) s[k] = String(fd.get(k)).trim();
+    s.onlineMeeting = fd.has('onlineMeeting');
+    if (!s.tenantId) s.tenantId = 'organizations';
+    saveSettings(s);
+    toast('Instellingen bewaard.');
+    setTimeout(() => location.reload(), 600);
+    return;
+  }
+  if (form.id === 'draftForm') {
+    const fd = new FormData(form);
+    const targetLabel = fd.get('targetLead');
+    const lead = targetLabel ? state.leads.find((l) => l.label === targetLabel) : nextEmptyLead();
+    if (!lead) { toast('Geen lege rij meer in het Excel.', 'err'); return; }
+    const d = {};
+    for (const k of DRAFT_FIELDS) d[k] = String(fd.get(k) ?? '').trim();
+    d.soort = fd.get('plan.soort'); d.samenvatting = fd.get('plan.samenvatting'); d.locatie = fd.get('plan.locatie');
+    const reqStr = String(fd.get('plan.gevraagdeData') || '');
+    applyDraft(lead, d, state.selectedMail);
+    lead.plan.gevraagdeData = reqStr;
+    if (reqStr && lead.plan.status === 'Nieuw') lead.plan.status = 'Datum voorgesteld';
+    const aantal = String(fd.get('plan.aantal') || '');
+    if (aantal && !lead.fields.opmerkingVraag.includes(aantal)) lead.fields.opmerkingVraag = [lead.fields.opmerkingVraag, `Aantal deelnemers: ${aantal}`].filter(Boolean).join(' · ');
+    await busy('Opslaan in Excel…', async () => {
+      await saveLead(lead);
+      state.draft = null;
+      toast(`Opgeslagen als ${lead.label} (rij ${lead.row}).`);
+    });
+    return;
+  }
+  if (form.id === 'leadForm') {
+    const lead = state.leads.find((l) => l.label === form.dataset.label);
+    if (e.submitter?.value === 'cancel') { $('#leadDialog').close(); return; }
+    readForm(form, lead);
+    $('#leadDialog').close();
+    await busy('Opslaan in Excel…', async () => {
+      await saveLead(lead);
+      // keep an existing Teams event in sync
+      if (lead.plan.eventId && lead.plan.datum) await pushLead(lead);
+      toast(`${lead.label} opgeslagen.`);
+    });
+  }
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'q') { state.filter.q = e.target.value; const pos = e.target.selectionStart; render(); const q = $('#q'); q.focus(); q.setSelectionRange(pos, pos); }
+});
+document.addEventListener('change', async (e) => {
+  if (e.target.id === 'statusFilter') { state.filter.status = e.target.value; render(); }
+  if (e.target.id === 'importFile' && e.target.files[0]) {
+    const file = e.target.files[0];
+    await busy('Excel importeren…', async () => {
+      const b = new LocalBackend();
+      state.leads = await b.importXlsx(file);
+      state.backend = b; state.demo = false;
+      localStorage.setItem('blikopener.local.imported', '1');
+      toast(`${activeLeads().length} leads geïmporteerd.`);
+    });
+  }
+});
+
+boot();
