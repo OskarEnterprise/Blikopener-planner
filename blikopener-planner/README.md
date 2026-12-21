@@ -129,6 +129,17 @@ The colleague list is stored in the browser. Set `VITE_TEAM_MEMBERS` (one per li
 3. Once a date is agreed: open the lead, enter the date and time, and set the status to *Bevestigd* (confirmed).
 4. **Planning → Alles naar Teams-agenda**. Done.
 
+**The Excel tab**
+
+The whole "Leads registreren" sheet, inside the app. Every change is saved straight away.
+
+- **Tabel**: one row per lead and every column B–AQ, under the same coloured headings as the Excel. Click a cell to fill it in.
+- **Per lead**: one lead at a time, split into the coloured rubrics (Info bedrijf, Oorsprong, Contactpersoon, Vraag, Doelgroep, Doelstellingen, Advies, Externe doorverwijzing, Samenwerking, Interne doorverwijzing). Each rubric shows how many fields are still empty. **Volgende onvolledige →** jumps to the next lead that is not complete.
+- **Orange** means no information yet. This applies in the app and in the downloaded Excel. As soon as a cell is filled in, it goes back to the normal style.
+- **Periode**: *Werkjaar* (15 September – 14 September, as in `2026_BLIKOPENER_vanaf_15.9.26`) or *Kalenderjaar*, based on *Datum contact*. **Tussentijds Excel downloaden** gives a copy of the Blikopener Excel with only the leads of that period, renumbered from Lead 1, in the original layout.
+
+When an e-mail is read, the app tries to answer every column: Claude gets the full list of columns with instructions per rubric. The follow-up questions (advies, doorverwijzing, samenwerking) start as "nee", and their details stay orange until they happen.
+
 **Removing things**
 
 - *Verwijder aanvraag* (in a lead): empties the whole row in the Excel and removes its Teams event.

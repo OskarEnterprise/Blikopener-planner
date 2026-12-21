@@ -5,12 +5,12 @@ import './style.css';
 import { loadSettings, saveSettings, isMicrosoftMode, DEFAULTS } from './settings.js';
 import { initAuth, getAccount, login, logout, isPersonalAddress, getMailAccount, connectMailbox, disconnectMailbox } from './auth.js';
 import { ExcelOnlineBackend, LocalBackend } from './backends.js';
-import { SECTIONS, LISTS, STATUSES, FIELD_BY_KEY, fmtDate } from './columns.js';
+import { SECTIONS, FIELDS, LISTS, STATUSES, FIELD_BY_KEY, FIRST_ROW, LAST_ROW, fmtDate, periodsFor, inPeriod } from './columns.js';
 import { listMails } from './mail.js';
 import { extract } from './ai.js';
 import { makeStaff } from './people.js';
 import { pushToCalendar, removeFromCalendar } from './calendar.js';
-import { emptyPlan } from './backends.js';
+import { emptyPlan, isEmptyLead } from './backends.js';
 
 /* ------------------------------------------------------------------ state */
 const state = {
@@ -24,6 +24,7 @@ const state = {
   view: location.hash.slice(1) || 'inbox',
   month: (() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1); })(),
   filter: { q: '', status: '' },
+  excel: { mode: 'tabel', q: '', period: '', onlyMissing: false, lead: '' },
   busy: '',
 };
 
@@ -132,7 +133,7 @@ function render() {
   <header class="top">
     <a class="brand" href="#inbox"><img src="${import.meta.env.BASE_URL}logo.svg" alt="The Enterprise"><span>Blikopener<br><b>planner</b></span></a>
     <nav>
-      ${[['inbox', 'Inbox'], ['aanvragen', 'Aanvragen'], ['planning', 'Planning'], ['instellingen', 'Instellingen']]
+      ${[['inbox', 'Inbox'], ['aanvragen', 'Aanvragen'], ['excel', 'Excel'], ['planning', 'Planning'], ['instellingen', 'Instellingen']]
         .map(([k, l]) => `<a href="#${k}" class="${state.view === k ? 'active' : ''}">${l}</a>`).join('')}
     </nav>
     <div class="who">
@@ -202,20 +203,47 @@ function viewInbox() {
   </div>`;
 }
 
-const DRAFT_FIELDS = ['organisatie', 'btw', 'straat', 'postcode', 'stad', 'land', 'voornaam', 'achternaam', 'email', 'telefoon',
-  'oorsprong', 'datumContact', 'vanWie', 'contactHogeschool', 'vraag', 'doelgroep', 'termijn', 'verwachting', 'thema'];
+const DRAFT_FIELDS = FIELDS.map((f) => f.key); // every Excel column B..AQ
 
 const CLR = '<button type="button" class="clear" data-act="clear-field" title="Leegmaken" aria-label="Leegmaken">✕</button>';
 
-function fieldInput(f, value, name = f.key) {
+function fieldInput(f, value, name = f.key, extra = '', rows = 3) {
   const v = value ?? '';
+  const miss = String(v).trim() ? '' : ' missing';
+  const attrs = `${name ? `name="${name}"` : ''} ${extra} aria-label="${esc(f.label)}"`;
   if (f.type === 'list') {
     const opts = LISTS[f.list];
-    return `<span class="field sel"><select name="${name}"><option value=""></option>${opts.map((o) => `<option ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}${v && !opts.includes(v) ? `<option selected>${esc(v)}</option>` : ''}</select>${CLR}</span>`;
+    return `<span class="field sel${miss}"><select ${attrs}><option value=""></option>${opts.map((o) => `<option ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}${v && !opts.includes(v) ? `<option selected>${esc(v)}</option>` : ''}</select>${CLR}</span>`;
   }
-  if (f.type === 'date') return `<span class="field"><input type="date" name="${name}" value="${esc(v)}">${CLR}</span>`;
-  if (f.type === 'long') return `<span class="field"><textarea name="${name}" rows="3">${esc(v)}</textarea>${CLR}</span>`;
-  return `<span class="field"><input name="${name}" value="${esc(v)}">${CLR}</span>`;
+  if (f.type === 'date') return `<span class="field${miss}"><input type="date" ${attrs} value="${esc(v)}">${CLR}</span>`;
+  if (f.type === 'long') return `<span class="field${miss}"><textarea ${attrs} rows="${rows}">${esc(v)}</textarea>${CLR}</span>`;
+  return `<span class="field${miss}"><input ${attrs} value="${esc(v)}">${CLR}</span>`;
+}
+
+/** All Excel columns grouped in the coloured rubrics of the original sheet. */
+function rubricsHtml(values, inputFn = (f, v) => fieldInput(f, v)) {
+  let band = '';
+  return SECTIONS.map((sec) => {
+    const miss = sec.fields.filter((f) => !String(values[f.key] ?? '').trim()).length;
+    const head = sec.band !== band ? `<h4 class="band">${esc((band = sec.band))}</h4>` : '';
+    return `${head}<section class="rubric" style="--sec:${sec.color}">
+      <header><span>${esc(sec.title)}</span><span class="cnt ${miss ? 'warn' : 'ok'}">${miss ? `${miss} leeg` : '✓ volledig'}</span></header>
+      <div class="grid">${sec.fields.map((f) => `<label class="${f.type === 'long' ? 'wide' : ''}">${esc(f.label)}${f.req ? ' *' : ''}${inputFn(f, values[f.key])}</label>`).join('')}</div>
+    </section>`;
+  }).join('');
+}
+
+/** Orange when empty, and keep the "x leeg" counter of the rubric up to date. */
+function markField(el) {
+  const empty = !String(el.value ?? '').trim();
+  el.closest('.field')?.classList.toggle('missing', empty);
+  el.closest('td')?.classList.toggle('missing', empty);
+  const rub = el.closest('.rubric');
+  if (rub) {
+    const n = rub.querySelectorAll('.field.missing').length;
+    const c = rub.querySelector('.cnt');
+    c.textContent = n ? `${n} leeg` : '✓ volledig'; c.className = `cnt ${n ? 'warn' : 'ok'}`;
+  }
 }
 /** Any input wrapped with a clear (✕) button. */
 const withClear = (input) => `<span class="field">${input}${CLR}</span>`;
@@ -256,9 +284,8 @@ function viewDraft() {
       <label>Locatie${withClear(`<input name="plan.locatie" value="${esc(d.locatie)}">`)}</label>
       <label>Aantal deelnemers${withClear(`<input name="plan.aantal" value="${esc(d.aantalDeelnemers)}">`)}</label>
     </div>
-    <div class="grid">
-      ${DRAFT_FIELDS.map((k) => { const f = FIELD_BY_KEY[k]; return `<label class="${f.type === 'long' ? 'wide' : ''}">${esc(f.label)}${f.req ? ' *' : ''}${fieldInput(f, d[k])}</label>`; }).join('')}
-    </div>
+    <p class="hint"><span class="swatch"></span> Oranje = geen info gevonden in de mail. Vul aan wat je weet; de rest kan je later aanvullen in de tab <b>Excel</b>.</p>
+    ${rubricsHtml(d)}
     <div class="row end">
       <button type="button" class="ghost" data-act="cancel-draft">Annuleren</button>
       <select name="targetLead">
@@ -289,7 +316,7 @@ function viewAanvragen() {
       <thead><tr><th>Lead</th><th>Organisatie</th><th>Vraag</th><th>Contact</th><th>Status</th><th>Gevraagd</th><th>Afgesproken</th><th>Agenda</th></tr></thead>
       <tbody>${rows.map((l) => `
         <tr data-lead="${esc(l.label)}">
-          <td>${esc(l.label)}</td>
+          <td>${esc(l.label)}<div class="meta" title="Ingevulde Excel-kolommen">${filledCount(l)}/${FIELDS.length}</div></td>
           <td><b>${esc(l.fields.organisatie)}</b><div class="meta">${esc(l.fields.stad)}</div></td>
           <td class="clip">${esc(l.fields.vraag)}</td>
           <td>${esc([l.fields.voornaam, l.fields.achternaam].join(' '))}<div class="meta">${esc(l.fields.contactHogeschool)}</div></td>
@@ -415,7 +442,114 @@ function viewInstellingen() {
   </section>`}`;
 }
 
-const views = { inbox: viewInbox, aanvragen: viewAanvragen, planning: viewPlanning, instellingen: viewInstellingen };
+/* ---------- Excel: the whole sheet in the app (table or per lead, by coloured rubric) */
+const filledCount = (l) => FIELDS.filter((f) => String(l.fields[f.key] ?? '').trim()).length;
+const periodList = () => periodsFor(activeLeads().map((l) => l.fields.datumContact));
+const currentPeriod = () => periodList().find((p) => p.id === state.excel.period) || null;
+function excelLeads() {
+  const p = currentPeriod(); const q = state.excel.q.toLowerCase();
+  return activeLeads().filter((l) => inPeriod(l.fields.datumContact, p)
+    && (!q || `${l.label} ${JSON.stringify(l.fields)}`.toLowerCase().includes(q))
+    && (!state.excel.onlyMissing || filledCount(l) < FIELDS.length));
+}
+const cellInput = (l, f, rows = 1) => fieldInput(f, l.fields[f.key], '', `data-cell="${esc(l.label)}" data-key="${f.key}"`, rows);
+
+function viewExcel() {
+  const leads = excelLeads();
+  const total = leads.length * FIELDS.length;
+  const filled = leads.reduce((n, l) => n + filledCount(l), 0);
+  const p = currentPeriod();
+  const noDate = p ? activeLeads().filter((l) => !l.fields.datumContact).length : 0;
+  return `
+  <section class="panel excel">
+    <div class="panel-head">
+      <h2>Excel <small>${leads.length} lead(s) · ${total ? Math.round((filled / total) * 100) : 0}% ingevuld</small></h2>
+      <div class="row">
+        <div class="seg" role="group" aria-label="Weergave">
+          <button class="${state.excel.mode === 'tabel' ? 'on' : ''}" data-act="excel-mode" data-mode="tabel">Tabel</button>
+          <button class="${state.excel.mode === 'rubriek' ? 'on' : ''}" data-act="excel-mode" data-mode="rubriek">Per lead</button>
+        </div>
+        <input type="search" id="excelQ" placeholder="Zoeken…" value="${esc(state.excel.q)}">
+        <select id="excelPeriod" aria-label="Periode"><option value="">Alle jaren</option>${periodList().map((x) => `<option value="${x.id}" ${x.id === state.excel.period ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select>
+        <label class="check"><input type="checkbox" id="excelMissing" ${state.excel.onlyMissing ? 'checked' : ''}> Enkel onvolledige</label>
+        <button data-act="export-period" title="Het Blikopener-Excel met de originele opmaak, lege cellen oranje">⬇ ${p ? 'Tussentijds Excel' : 'Excel'} downloaden</button>
+      </div>
+    </div>
+    <p class="hint"><span class="swatch"></span> Oranje = nog geen info. Klik in een cel om aan te vullen; elke wijziging wordt meteen bewaard. <span id="saveState"></span>${noDate ? ` · ${noDate} lead(s) zonder “Datum contact” vallen buiten deze periode.` : ''}</p>
+    ${state.excel.mode === 'tabel' ? excelTable(leads) : excelRubrics(leads)}
+  </section>`;
+}
+
+function excelTable(leads) {
+  return `<div class="xl-wrap"><table class="xl">
+    <thead>
+      <tr class="sec"><th class="stick" rowspan="2">Lead</th>${SECTIONS.map((sec) => `<th colspan="${sec.fields.length}" style="background:${sec.color}">${esc(sec.title)}</th>`).join('')}</tr>
+      <tr class="lab">${FIELDS.map((f) => `<th style="background:${f.color}" title="${esc(f.label)} (kolom ${f.col})">${esc(f.label)}${f.req ? ' *' : ''}</th>`).join('')}</tr>
+    </thead>
+    <tbody>${leads.map((l) => `<tr>
+      <th class="stick"><button class="linkish" data-act="excel-open" data-label="${esc(l.label)}" title="Open per rubriek">${esc(l.label)}</button><small class="fill">${filledCount(l)}/${FIELDS.length}</small><div class="meta">${esc(l.fields.organisatie || '')}</div></th>
+      ${FIELDS.map((f) => `<td class="t-${f.type}${String(l.fields[f.key] ?? '').trim() ? '' : ' missing'}">${cellInput(l, f)}</td>`).join('')}
+    </tr>`).join('') || `<tr><td colspan="${FIELDS.length + 1}" class="empty">Geen leads voor deze selectie.</td></tr>`}</tbody>
+  </table></div>`;
+}
+
+function excelRubrics(leads) {
+  const cur = leads.find((l) => l.label === state.excel.lead) || leads[0];
+  if (!cur) return '<p class="empty">Geen leads voor deze selectie.</p>';
+  return `<div class="rub-layout">
+    <aside class="rub-list">${leads.map((l) => {
+      const n = filledCount(l);
+      return `<button class="${l === cur ? 'on' : ''}" data-act="excel-open" data-label="${esc(l.label)}">
+        <b>${esc(l.label)}</b> <span>${esc(l.fields.organisatie || '–')}</span>
+        <span class="bar"><i style="width:${(n / FIELDS.length) * 100}%"></i></span><small>${FIELDS.length - n ? `${FIELDS.length - n} leeg` : '✓ volledig'}</small></button>`;
+    }).join('')}</aside>
+    <div class="rub-main" data-current="${esc(cur.label)}">
+      <div class="panel-head"><h3>${esc(cur.label)} · ${esc(cur.fields.organisatie || 'zonder organisatie')} <small class="fill">${filledCount(cur)}/${FIELDS.length}</small></h3>
+        <div class="row"><button class="ghost" data-lead="${esc(cur.label)}">Planning &amp; agenda</button><button data-act="excel-next">Volgende onvolledige →</button></div></div>
+      ${rubricsHtml(cur.fields, (f) => cellInput(cur, f, 3))}
+    </div>
+  </div>`;
+}
+
+// autosave of a cell in the Excel tab
+const saveTimers = {};
+function cellChanged(el) {
+  const lead = state.leads.find((l) => l.label === el.dataset.cell);
+  if (!lead) return;
+  lead.fields[el.dataset.key] = String(el.value ?? '').trim();
+  const n = filledCount(lead);
+  const row = el.closest('tr');
+  row?.querySelector('.fill') && (row.querySelector('.fill').textContent = `${n}/${FIELDS.length}`);
+  const ss = $('#saveState'); if (ss) ss.textContent = '· bewaren…';
+  clearTimeout(saveTimers[lead.label]);
+  saveTimers[lead.label] = setTimeout(async () => {
+    try {
+      await state.backend.saveLead(lead, state.leads);
+      lead.empty = isEmptyLead(lead.fields);
+      const s2 = $('#saveState'); if (s2) s2.textContent = `· ✓ bewaard om ${new Date().toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' })}`;
+    } catch (err) { toast(`${lead.label} bewaren mislukt: ${err.message}`, 'err'); }
+  }, 500);
+}
+
+/** Download the Blikopener Excel: all leads, or only the leads of the chosen (work)year, renumbered from Lead 1. */
+async function exportPeriod() {
+  const p = currentPeriod();
+  const today = new Date().toISOString().slice(0, 10);
+  if (!p) return state.backend.exportXlsx(state.leads, { fileName: `BLIKOPENER_export_${today}.xlsx` });
+  const sel = activeLeads().filter((l) => inPeriod(l.fields.datumContact, p))
+    .sort((a, b) => String(a.fields.datumContact).localeCompare(String(b.fields.datumContact)));
+  if (!sel.length) throw new Error('Geen leads in deze periode.');
+  const slots = Array.from({ length: LAST_ROW - FIRST_ROW + 1 }, (_, i) => {
+    const label = `Lead ${i + 1}`; const src = sel[i];
+    return src ? { ...src, row: FIRST_ROW + i, label, plan: { ...src.plan, lead: label } }
+      : { row: FIRST_ROW + i, label, fields: Object.fromEntries(FIELDS.map((f) => [f.key, ''])), plan: emptyPlan(label), empty: true };
+  });
+  const name = p.id.startsWith('w') ? `${p.from.slice(0, 4)}-${p.to.slice(0, 4)}` : p.from.slice(0, 4);
+  await state.backend.exportXlsx(slots, { relabel: true, fileName: `${name}_BLIKOPENER_tussentijds_${today}.xlsx` });
+  toast(`${sel.length} lead(s) uit ${p.label} gedownload.`);
+}
+
+const views = { inbox: viewInbox, aanvragen: viewAanvragen, excel: viewExcel, planning: viewPlanning, instellingen: viewInstellingen };
 
 /* ------------------------------------------------------------------ lead dialog */
 function openLead(label) {
@@ -437,10 +571,7 @@ function openLead(label) {
       <label class="wide">Collega’s uitnodigen${withClear(`<input name="plan.deelnemers" value="${esc(p.deelnemers)}" placeholder="naam@howest.be; …">`)}</label>
       <label class="wide">Samenvatting${withClear(`<input name="plan.samenvatting" value="${esc(p.samenvatting)}">`)}</label>
     </div>
-    ${SECTIONS.map((sec, i) => `
-      <details ${i < 4 ? 'open' : ''}><summary>${esc(sec.title)}</summary>
-        <div class="grid">${sec.fields.map((f) => `<label class="${f.type === 'long' ? 'wide' : ''}">${esc(f.label)}${f.req ? ' *' : ''}${fieldInput(f, lead.fields[f.key])}</label>`).join('')}</div>
-      </details>`).join('')}
+    ${rubricsHtml(lead.fields)}
     <div class="row end sticky">
       ${lead.empty ? '' : '<button type="button" class="ghost danger left" data-act="delete-lead">Verwijder aanvraag</button>'}
       ${p.eventId ? `<span class="pill ok">✓ staat in de Teams-agenda</span><button type="button" class="ghost" data-act="remove-event" title="Afspraak uit de Teams-agenda halen">Uit agenda</button>` : ''}
@@ -499,11 +630,20 @@ document.addEventListener('click', async (e) => {
     case 'analyse':
       return busy('E-mail analyseren…', async () => { state.draft = await extract(state.selectedMail, state.settings, staffContext()); });
     case 'cancel-draft': state.draft = null; render(); return;
+    case 'excel-mode': state.excel.mode = e.target.closest('[data-mode]').dataset.mode; render(); return;
+    case 'excel-open': state.excel.lead = e.target.closest('[data-label]').dataset.label; state.excel.mode = 'rubriek'; render(); window.scrollTo(0, 0); return;
+    case 'excel-next': {
+      const list = excelLeads(); const i = list.findIndex((l) => l.label === $('.rub-main')?.dataset.current);
+      const next = [...list.slice(i + 1), ...list.slice(0, i + 1)].find((l) => filledCount(l) < FIELDS.length && l.label !== list[i]?.label);
+      if (!next) { toast('Alle leads in deze selectie zijn volledig ingevuld.'); return; }
+      state.excel.lead = next.label; render(); window.scrollTo(0, 0); return;
+    }
+    case 'export-period': return busy('Excel maken…', exportPeriod);
     case 'ignore-mail': case 'unignore-mail':
       setIgnored(state.selectedMail.id, act === 'ignore-mail'); state.draft = null; render(); return;
     case 'clear-field': {
       const el = e.target.closest('.field')?.querySelector('input, select, textarea');
-      if (el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); el.focus(); }
+      if (el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); el.focus(); }
       return;
     }
     case 'remove-date': {
@@ -655,10 +795,16 @@ document.addEventListener('submit', async (e) => {
 });
 
 document.addEventListener('input', (e) => {
+  if (e.target.closest?.('.field')) markField(e.target);
+  if (e.target.id === 'excelQ') { state.excel.q = e.target.value; const pos = e.target.selectionStart; render(); const q = $('#excelQ'); q.focus(); q.setSelectionRange(pos, pos); }
   if (e.target.classList?.contains('dates-input')) e.target.closest('label').querySelector('.chips').innerHTML = dateChips(e.target.value);
   if (e.target.id === 'q') { state.filter.q = e.target.value; const pos = e.target.selectionStart; render(); const q = $('#q'); q.focus(); q.setSelectionRange(pos, pos); }
 });
 document.addEventListener('change', async (e) => {
+  if (e.target.closest?.('.field')) markField(e.target);
+  if (e.target.dataset?.cell) cellChanged(e.target);
+  if (e.target.id === 'excelPeriod') { state.excel.period = e.target.value; render(); }
+  if (e.target.id === 'excelMissing') { state.excel.onlyMissing = e.target.checked; render(); }
   if (e.target.id === 'statusFilter') { state.filter.status = e.target.value; render(); }
   if (e.target.id === 'importFile' && e.target.files[0]) {
     const file = e.target.files[0];

@@ -4,9 +4,53 @@
 // The "Planning (app)" tab is (re)written using the original's own header/cell styles.
 import JSZip from 'jszip';
 import {
-  FIELDS, SHEET_LEADS, SHEET_PLANNING, FIRST_ROW, HEADER_ROW, PLAN_COLUMNS,
+  FIELDS, SHEET_LEADS, SHEET_PLANNING, FIRST_ROW, HEADER_ROW, PLAN_COLUMNS, MISSING_COLOR,
   colToIndex, indexToCol, isoToSerial,
 } from './columns.js';
+
+const MISSING_ARGB = 'FF' + MISSING_COLOR.replace('#', '').toUpperCase();
+
+/**
+ * Style helper: makes "orange" copies of existing cell styles (same font, border, number format,
+ * only the fill changes) and recognises them again, so a re-imported export does not stay orange.
+ */
+async function missingStyles(zip) {
+  const path = 'xl/styles.xml';
+  const doc = parse(await zip.file(path).async('string'));
+  const fills = doc.getElementsByTagNameNS(NS, 'fills')[0];
+  const xfsEl = doc.getElementsByTagNameNS(NS, 'cellXfs')[0];
+  const xfs = () => [...xfsEl.getElementsByTagNameNS(NS, 'xf')];
+  const fillList = [...fills.getElementsByTagNameNS(NS, 'fill')];
+  // existing orange fill (from an earlier export) or a new one
+  let fillId = fillList.findIndex((f) => f.getElementsByTagNameNS(NS, 'fgColor')[0]?.getAttribute('rgb')?.toUpperCase() === MISSING_ARGB);
+  if (fillId < 0) {
+    const f = doc.createElementNS(NS, 'fill');
+    const pf = doc.createElementNS(NS, 'patternFill'); pf.setAttribute('patternType', 'solid');
+    const fg = doc.createElementNS(NS, 'fgColor'); fg.setAttribute('rgb', MISSING_ARGB);
+    const bg = doc.createElementNS(NS, 'bgColor'); bg.setAttribute('indexed', '64');
+    pf.appendChild(fg); pf.appendChild(bg); f.appendChild(pf); fills.appendChild(f);
+    fillId = fillList.length;
+    fills.setAttribute('count', String(fillId + 1));
+  }
+  const cache = new Map();
+  let changed = false;
+  return {
+    isMissing: (s) => xfs()[+s || 0]?.getAttribute('fillId') === String(fillId),
+    orange(s) {
+      const key = String(+s || 0);
+      if (cache.has(key)) return cache.get(key);
+      const base = xfs()[+key] || xfs()[0];
+      const xf = base.cloneNode(true);
+      xf.setAttribute('fillId', String(fillId)); xf.setAttribute('applyFill', '1');
+      xfsEl.appendChild(xf);
+      const idx = String(xfs().length - 1);
+      xfsEl.setAttribute('count', String(xfs().length));
+      cache.set(key, idx); changed = true;
+      return idx;
+    },
+    save() { if (changed || fills.getAttribute('count')) put(zip, path, serialize(doc)); },
+  };
+}
 
 const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -94,7 +138,13 @@ function valueFor(field, v) {
   return [v, 'text'];
 }
 
-export async function patchWorkbook(templateBuffer, leads) {
+/**
+ * @param templateBuffer the original workbook (or the blank template)
+ * @param leads          one entry per row 11..102 ({row, label, fields, plan, empty})
+ * @param opts.markMissing colour empty cells of filled-in leads orange (default true)
+ * @param opts.relabel   overwrite the "Lead n" labels in column A (used for a per-year export)
+ */
+export async function patchWorkbook(templateBuffer, leads, { markMissing = true, relabel = false } = {}) {
   const zip = await JSZip.loadAsync(templateBuffer);
   const { wb, rels, paths } = await sheetPaths(zip);
   const leadsPath = paths[SHEET_LEADS];
@@ -110,17 +160,25 @@ export async function patchWorkbook(templateBuffer, leads) {
   if (styleRow) for (const c of styleRow.getElementsByTagNameNS(NS, 'c')) defaultStyle[colOf(c.getAttribute('r'))] = c.getAttribute('s');
   const headerStyle = [...(rows.get(HEADER_ROW)?.getElementsByTagNameNS(NS, 'c') || [])].find((c) => c.getAttribute('r') === `B${HEADER_ROW}`)?.getAttribute('s');
 
+  const st = await missingStyles(zip);
   for (const lead of leads) {
     if (lead.empty && !rows.has(lead.row)) continue;
     const row = getRow(doc, sheetData, rows, lead.row);
     const a = getCell(doc, row, 'A', defaultStyle.B);
-    if (!cellText(a).trim()) setCell(doc, a, lead.label, 'text');
+    if (relabel || !cellText(a).trim()) setCell(doc, a, lead.label, 'text');
     for (const f of FIELDS) {
       const [v, kind] = valueFor(f, lead.fields[f.key]);
       const c = getCell(doc, row, f.col, defaultStyle[f.col]);
       setCell(doc, c, v, kind);
+      // orange = still to fill in; back to the column's normal style once filled
+      const cur = c.getAttribute('s');
+      const wasMissing = st.isMissing(cur);
+      const base = wasMissing ? defaultStyle[f.col] : (cur || defaultStyle[f.col]);
+      if (markMissing && !lead.empty && v === '') c.setAttribute('s', st.orange(base));
+      else if (wasMissing) { if (defaultStyle[f.col]) c.setAttribute('s', defaultStyle[f.col]); else c.removeAttribute('s'); }
     }
   }
+  st.save();
   // Keep clickable e-mail links only where they still match the cell; drop stale ones.
   const linksEl = doc.getElementsByTagNameNS(NS, 'hyperlinks')[0];
   if (linksEl) {

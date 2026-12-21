@@ -3,8 +3,9 @@
 //  - LocalBackend: browser storage, with import/export of the .xlsx (demo or no-IT fallback)
 const loadExcelJS = async () => (await import('exceljs')).default;
 import { graph, shareIdFromUrl } from './graph.js';
+import { getToken } from './auth.js';
 import {
-  FIELDS, SHEET_LEADS, SHEET_PLANNING, FIRST_ROW, LAST_ROW, PLAN_COLUMNS,
+  FIELDS, SHEET_LEADS, SHEET_PLANNING, FIRST_ROW, LAST_ROW, PLAN_COLUMNS, MISSING_COLOR,
   colToIndex, indexToCol, serialToIso, isoToSerial,
 } from './columns.js';
 import { demoLeads } from './demo.js';
@@ -27,7 +28,7 @@ function rowToFields(rowValues) {
   return fields;
 }
 
-function isEmptyLead(fields) {
+export function isEmptyLead(fields) {
   return !fields.organisatie && !fields.vraag && !fields.email && !fields.voornaam;
 }
 
@@ -49,6 +50,15 @@ function fieldsToRow(fields) {
   }
   return { values, formats };
 }
+
+function downloadBlob(blob, fileName) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = fileName;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+const defaultExportName = () => `BLIKOPENER_export_${new Date().toISOString().slice(0, 10)}.xlsx`;
 
 /* ---------------------------------------------------------------- Excel online */
 export class ExcelOnlineBackend {
@@ -105,7 +115,39 @@ export class ExcelOnlineBackend {
     await graph(`${this.ws(SHEET_LEADS)}/range(address='B${lead.row}:AQ${lead.row}')`, {
       method: 'PATCH', scopes: FILE_SCOPES, body: { values: [values], numberFormat: [formats] },
     });
+    await this.markMissing(lead).catch((e) => console.warn('Oranje markering mislukt', e));
     await this.savePlan(lead);
+  }
+
+  // Colour empty cells of this lead orange, filled cells back to no fill (one Graph $batch call).
+  async markMissing(lead) {
+    const empty = isEmptyLead(lead.fields);
+    const runs = [];
+    for (const f of FIELDS) {
+      const miss = !empty && !String(lead.fields[f.key] ?? '').trim();
+      const last = runs[runs.length - 1];
+      if (last && last.miss === miss) last.to = f.col; else runs.push({ miss, from: f.col, to: f.col });
+    }
+    const base = `${this.ws(SHEET_LEADS)}`.replace(/^\//, '');
+    const requests = runs.map((r, i) => {
+      const url = `${base}/range(address='${r.from}${lead.row}:${r.to}${lead.row}')/format/fill${r.miss ? '' : '/clear'}`;
+      return r.miss
+        ? { id: String(i + 1), method: 'PATCH', url, body: { color: MISSING_COLOR }, headers: { 'Content-Type': 'application/json' } }
+        : { id: String(i + 1), method: 'POST', url, body: {}, headers: { 'Content-Type': 'application/json' } };
+    });
+    for (let i = 0; i < requests.length; i += 20) {
+      await graph('/$batch', { method: 'POST', scopes: FILE_SCOPES, body: { requests: requests.slice(i, i + 20) } });
+    }
+  }
+
+  // Download the online workbook and fill in the given leads (used for the per-year export).
+  async exportXlsx(leads, { fileName = defaultExportName(), relabel = false } = {}) {
+    await this.resolve();
+    const token = await getToken(FILE_SCOPES);
+    const res = await fetch(`https://graph.microsoft.com/v1.0${this.wb.replace(/\/workbook$/, '')}/content`, { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) throw new Error(`Excel downloaden mislukt (${res.status}).`);
+    const { patchWorkbook } = await import('./xlsxpatch.js');
+    downloadBlob(await patchWorkbook(await res.arrayBuffer(), leads, { relabel }), fileName);
   }
 
   async savePlan(lead) {
@@ -189,18 +231,13 @@ export class LocalBackend {
 
   // Export = the original workbook with only the values filled in (layout untouched).
   // Without an imported file, the blank Blikopener template shipped with the app is used.
-  async exportXlsx(leads) {
+  async exportXlsx(leads, { fileName = defaultExportName(), relabel = false } = {}) {
     const { patchWorkbook } = await import('./xlsxpatch.js');
     const tpl = localStorage.getItem(TEMPLATE_KEY);
     const buf = tpl
       ? base64ToArrayBuffer(tpl)
       : await (await fetch(`${import.meta.env.BASE_URL}template.xlsx`)).arrayBuffer();
-    const blob = await patchWorkbook(buf, leads);
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `BLIKOPENER_export_${new Date().toISOString().slice(0, 10)}.xlsx`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    downloadBlob(await patchWorkbook(buf, leads, { relabel }), fileName);
   }
 }
 

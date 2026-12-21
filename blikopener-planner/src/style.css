@@ -170,3 +170,53 @@ button.clear:hover { background: var(--pink); color: var(--black); transform: no
 .chip button { padding: 0; width: 1.3rem; height: 1.3rem; font-size: .65rem; border: none; border-radius: 50%; background: var(--mist); color: var(--petrol); }
 .chip button:hover { background: var(--pink); color: var(--black); transform: none; }
 .row .left { margin-right: auto; }
+
+/* ---------- missing info (orange) + rubrics in the colours of the Excel */
+:root { --missing: #FFBF75; }
+.field.missing > input, .field.missing > select, .field.missing > textarea { background: var(--missing); border-color: #E89A45; }
+.swatch { display: inline-block; width: .9em; height: .9em; border-radius: 3px; background: var(--missing); border: 1px solid #E89A45; vertical-align: -1px; }
+.band { margin: 1.2rem 0 .4rem; font-size: .75rem; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--petrol); }
+.rubric { border: 1.5px solid var(--line); border-left: 8px solid var(--sec); border-radius: 12px; margin: .55rem 0; background: #fff; overflow: hidden; }
+.rubric > header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .5rem .9rem; background: var(--sec); font-weight: 800; font-size: .9rem; }
+.rubric > .grid { padding: .8rem .9rem 1rem; }
+.cnt { font-size: .72rem; font-weight: 700; padding: .12rem .55rem; border-radius: 999px; background: #fff; }
+.cnt.warn { background: var(--missing); }
+.cnt.ok { background: var(--petrol); color: #fff; }
+
+/* ---------- Excel tab */
+.seg { display: inline-flex; border: 2px solid var(--black); border-radius: 999px; overflow: hidden; }
+.seg button { border: none; border-radius: 0; background: transparent; color: var(--black); padding: .4rem .9rem; }
+.seg button.on { background: var(--black); color: var(--paper); }
+.seg button:hover { transform: none; }
+button.linkish { background: none; border: none; padding: 0; color: var(--black); font-weight: 800; text-decoration: underline; text-underline-offset: 3px; }
+.xl-wrap { overflow: auto; max-height: calc(100vh - 290px); min-height: 300px; border: 1.5px solid var(--line); border-radius: 12px; background: #fff; }
+table.xl { border-collapse: separate; border-spacing: 0; font-size: .8rem; width: max-content; }
+table.xl th, table.xl td { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 0; vertical-align: top; }
+table.xl thead th { position: sticky; z-index: 2; font-weight: 700; text-align: left; padding: .4rem .5rem; color: var(--black); }
+table.xl tr.sec th { top: 0; height: 34px; box-sizing: border-box; font-size: .78rem; white-space: nowrap; }
+table.xl tr.lab th { top: 34px; font-size: .72rem; line-height: 1.2; min-width: 150px; max-width: 220px; white-space: normal; }
+table.xl th.stick { position: sticky; left: 0; z-index: 1; background: var(--paper); min-width: 150px; max-width: 180px; padding: .45rem .6rem; text-align: left; }
+table.xl thead th.stick { z-index: 3; top: 0; background: var(--paper); }
+table.xl th.stick .fill { margin-left: .4rem; font-size: .7rem; color: var(--petrol); font-weight: 600; }
+table.xl td.missing { background: var(--missing); }
+table.xl td input, table.xl td select, table.xl td textarea { border: none; border-radius: 0; background: transparent; font-size: .8rem; padding: .45rem .5rem; min-height: 2.3rem; }
+table.xl td .field.missing > * { background: transparent; }
+table.xl td input:focus, table.xl td select:focus, table.xl td textarea:focus { outline: 3px solid var(--yellow); outline-offset: -3px; background: #fff; }
+table.xl td.t-text { min-width: 160px; } table.xl td.t-date { min-width: 150px; }
+table.xl td.t-list { min-width: 210px; } table.xl td.t-long { min-width: 280px; }
+table.xl td textarea { resize: none; height: 2.3rem; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: block; }
+table.xl td textarea:focus { position: relative; z-index: 4; height: 8rem; white-space: pre-wrap; overflow: auto; box-shadow: 0 6px 20px rgba(0,0,0,.18); }
+table.xl tbody tr:hover th.stick { background: var(--mist); }
+.rub-layout { display: grid; grid-template-columns: 270px 1fr; gap: 1.2rem; align-items: start; }
+.rub-list { display: flex; flex-direction: column; gap: .35rem; max-height: calc(100vh - 260px); overflow: auto; position: sticky; top: 1rem; padding-right: .3rem; }
+.rub-list button { display: grid; grid-template-columns: auto 1fr; gap: .15rem .5rem; text-align: left; white-space: normal; background: #fff; color: var(--black); border: 1.5px solid var(--line); border-radius: 12px; padding: .5rem .7rem; font-weight: 400; font-size: .82rem; }
+.rub-list button span:not(.bar) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rub-list button.on { border-color: var(--black); background: var(--mist); }
+.rub-list .bar { grid-column: 1 / -1; height: 6px; border-radius: 3px; background: var(--missing); overflow: hidden; }
+.rub-list .bar i { display: block; height: 100%; background: var(--petrol); }
+.rub-list small { grid-column: 1 / -1; color: var(--petrol); font-weight: 600; }
+.rub-main h3 small { font-size: .8rem; color: var(--petrol); }
+@media (max-width: 900px) { .rub-layout { grid-template-columns: 1fr; } .rub-list { position: static; max-height: 220px; } }
+table.xl th { text-transform: none; letter-spacing: 0; }
+table.xl tr.sec th { text-transform: uppercase; letter-spacing: .04em; }
+table.xl th.stick .meta { font-weight: 400; font-size: .75rem; color: var(--petrol); }

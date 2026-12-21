@@ -40,7 +40,7 @@ export const LISTS = {
 const C = (key, col, label, type = 'text', list = null, req = false) => ({ key, col, label, type, list, req });
 
 export const SECTIONS = [
-  { title: 'Info bedrijf / organisatie', fields: [
+  { title: 'Info bedrijf / organisatie', color: '#D9F2D0', band: 'Intro', fields: [
     C('organisatie', 'B', 'Bedrijf / organisatie', 'text', null, true),
     C('btw', 'C', 'BTW-nummer (BE0000.000.000)', 'text', null, true),
     C('straat', 'D', 'Straat en huisnummer', 'text', null, true),
@@ -52,46 +52,50 @@ export const SECTIONS = [
     C('email', 'J', 'E-mailadres', 'text', null, true),
     C('telefoon', 'K', 'Telefoonnummer'),
   ]},
-  { title: 'Oorsprong lead', fields: [
+  { title: 'Oorsprong lead', color: '#CAEEFB', band: 'Intro', fields: [
     C('oorsprong', 'L', 'Hoe? Type en subtype', 'list', 'oorsprong'),
     C('datumContact', 'M', 'Datum contact', 'date', null, true),
     C('vanWie', 'N', 'Van wie? (naam, e-mail, organisatie)'),
     C('opmerkingOorsprong', 'O', 'Open opmerking', 'long'),
   ]},
-  { title: 'Contactpersoon binnen de hogeschool', fields: [
+  { title: 'Contactpersoon binnen de hogeschool', color: '#FBE3D6', band: 'Intro', fields: [
     C('contactHogeschool', 'P', 'Contactpersoon binnen de hogeschool', 'text', null, true),
     C('blikopenerLead', 'Q', 'Blikopener lead?', 'list', 'janee', true),
   ]},
-  { title: 'Vraag', fields: [
+  { title: 'Vraag', color: '#F2CFEE', band: 'Vraag', fields: [
     C('intake', 'R', 'Intakegesprek heeft plaatsgevonden', 'list', 'janee', true),
     C('vraag', 'S', 'De concrete vraag of idee (SMART)', 'long', null, true),
     C('datumIntake', 'T', 'Datum afsluiting intake', 'date', null, true),
+  ]},
+  { title: 'Welke doelgroep heeft hier baat bij?', color: '#DCEAF7', band: 'Vraag', fields: [
     C('doelgroep', 'U', 'Doelgroep type', 'list', 'doelgroep'),
     C('termijn', 'V', 'Termijn implementatie', 'list', 'termijn'),
+  ]},
+  { title: 'Doelstellingen', color: '#C2F1C8', band: 'Vraag', fields: [
     C('verwachting', 'W', 'Verwachtingen resultaten', 'list', 'verwachting', true),
     C('thema', 'X', 'Blikopener thema', 'list', 'thema', true),
     C('opmerkingVraag', 'Y', 'Open opmerking', 'long'),
   ]},
-  { title: 'Advies', fields: [
+  { title: 'Advies', color: '#FBE3D6', band: 'Vervolgstappen', fields: [
     C('advies', 'Z', 'Advies heeft plaatsgevonden', 'list', 'janee', true),
     C('soortAdvies', 'AA', 'Soort advies', 'list', 'advies'),
     C('adviesBeschrijving', 'AB', 'Korte beschrijving advies', 'long'),
     C('datumAdvies', 'AC', 'Datum afsluiting advies', 'date'),
   ]},
-  { title: 'Externe doorverwijzing', fields: [
+  { title: 'Externe doorverwijzing', color: '#F2CFEE', band: 'Vervolgstappen', fields: [
     C('extern', 'AD', 'Externe doorverwijzing heeft plaatsgevonden', 'list', 'janee', true),
     C('externOrg', 'AE', 'Naam bedrijf/organisatie (naam, adres, btw)'),
     C('externContact', 'AF', 'Contactpersoon (naam en e-mail)'),
     C('externWaarom', 'AG', 'Waarom doorverwijzen', 'long'),
     C('datumExtern', 'AH', 'Datum afsluiting externe doorverwijzing', 'date'),
   ]},
-  { title: 'Samenwerking met de hogeschool', fields: [
+  { title: 'Samenwerking met de hogeschool', color: '#DCEAF7', band: 'Vervolgstappen', fields: [
     C('afgehandeld', 'AI', 'Contact is afgehandeld', 'list', 'janee', true),
     C('typeSamenwerking', 'AJ', 'Type', 'list', 'samenwerking'),
     C('datumAfsluiting', 'AK', 'Datum afsluiting lead', 'date'),
     C('opmerkingSamenwerking', 'AL', 'Open opmerkingen', 'long'),
   ]},
-  { title: 'Interne doorverwijzing', fields: [
+  { title: 'Interne doorverwijzing', color: '#FBE3D6', band: 'Vervolgstappen', fields: [
     C('intern', 'AM', 'Interne doorverwijzing heeft plaatsgevonden', 'list', 'janee', true),
     C('kennisgroep', 'AN', 'Kennisgroepen (Howest onderzoeksgroep)'),
     C('internContact', 'AO', 'Contactpersoon interne doorverwijzing'),
@@ -100,7 +104,24 @@ export const SECTIONS = [
   ]},
 ];
 
-export const FIELDS = SECTIONS.flatMap((s) => s.fields);
+export const FIELDS = SECTIONS.flatMap((s) => s.fields.map((f) => Object.assign(f, { section: s.title, color: s.color })));
+// colour used for cells that still need information (app + exported Excel)
+export const MISSING_COLOR = '#FFBF75';
+
+/** "Lead" period helpers: werkjaar = 15 September .. 14 September (as in 2026_BLIKOPENER_vanaf_15.9.26). */
+export function periodsFor(isoDates) {
+  const out = new Map();
+  for (const iso of isoDates) {
+    const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) continue;
+    const y = +m[1]; const md = +m[2] * 100 + +m[3];
+    const wy = md >= 915 ? y : y - 1;
+    out.set(`w${wy}`, { id: `w${wy}`, label: `Werkjaar ${wy}–${wy + 1} (vanaf 15/09/${wy})`, from: `${wy}-09-15`, to: `${wy + 1}-09-14`, sort: wy * 10 + 1 });
+    out.set(`k${y}`, { id: `k${y}`, label: `Kalenderjaar ${y}`, from: `${y}-01-01`, to: `${y}-12-31`, sort: y * 10 });
+  }
+  return [...out.values()].sort((a, b) => b.sort - a.sort);
+}
+export const inPeriod = (iso, p) => !p || (Boolean(iso) && iso >= p.from && iso <= p.to);
 export const FIELD_BY_KEY = Object.fromEntries(FIELDS.map((f) => [f.key, f]));
 
 // Planning sheet (added by the app, the official sheet stays untouched)
